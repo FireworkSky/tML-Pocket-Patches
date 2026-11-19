@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>MobileLauncher.Patches</AssemblyName>
+    <RootNamespace>MobileLauncher.Patches</RootNamespace>
+    <LauncherRoot Condition="'$(LauncherRoot)' == ''">$(MSBuildThisFileDirectory)..\..</LauncherRoot>
+    <MonoMod_ReallySkipCheckTargetRuntime>true</MonoMod_ReallySkipCheckTargetRuntime>
+    <Nullable>annotations</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(LauncherRoot)/managed/MobileLauncher.Bootstrap/MobileLauncher.Bootstrap.csproj" />
+    <Reference Include="$(LauncherRoot)/build/game-references/*.dll" Private="false" />
+    <Reference Include="$(LauncherRoot)/external/monomod/*.dll" Private="false" />
+  </ItemGroup>
+  <Target Name="CheckGameReferences" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(LauncherRoot)/build/game-references/tModLoader.dll')" Text="Run scripts/build/prepare-game-references.ps1 with a precompiled tModLoader release first." />
+  </Target>
+</Project>

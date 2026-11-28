@@ -67,7 +67,9 @@ internal static class TouchInputPatch
         foreach (var type in new[] { typeof(Main), typeof(Terraria.Utils) })
             foreach (var method in type.GetMethods(flags).Where(method =>
                 method.Name is "DrawCursor" or "DrawCursorSingle" or "DrawInterface_36_Cursor"))
-                Skip(method, () => SDL2.SDL.SDL_ShowCursor(0));
+                hooks.Add(new RuntimeMethodHook(method, (_, next) =>
+                    AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var visible) && visible
+                        ? next() : null));
         Patcher.Log($"Adapter applied; native contacts -> FNA -> MobileJoystick; capacity={_touches.Length}.");
     }
 
@@ -195,9 +197,23 @@ internal static class TouchInputPatch
         {
             _mouseInputCalls++;
             if (_mouseInputCalls == 1) Patcher.Log("Terraria input hook running.");
-            _touchInputActive = TryReadTouch(out var position, out var pressed);
+            var trackpad = AppContext.GetData("MobileLauncher.TrackpadInput") as Func<(Vector2 Position, bool Pressed)?>;
+            var pointer = trackpad?.Invoke();
+            if (pointer is { } sample)
+            {
+                _primaryFingerId = NO_FINGER;
+                _lastPosition = sample.Position;
+                _touchPressed = sample.Pressed;
+                _touchInputActive = true;
+            }
+            else
+            {
+                _touchInputActive = TryReadTouch(out _, out _);
+            }
+            var position = _lastPosition;
+            var pressed = _touchPressed;
             SDL2.SDL.SDL_ShowCursor(0);
-            ApplyTouchToPlayerInput(position, pressed);
+            ApplyTouchToPlayerInput(position, pressed, pointer.HasValue);
             if (pressed) _pressedSamples++; else _releasedSamples++;
             bool edge = pressed != _lastDiagnosticPressed;
             _lastDiagnosticPressed = pressed;
@@ -274,6 +290,8 @@ internal static class TouchInputPatch
     private static bool TryReadTouch(out Vector2 position, out bool pressed)
     {
         var touches = TouchPanel.GetState();
+        int? hudFinger = (AppContext.GetData("MobileLauncher.FpsFinger") as Func<int?>)?.Invoke();
+        var keyboardFinger = AppContext.GetData("MobileLauncher.KeyboardFinger") as Func<int, bool>;
         TouchLocation selected = default;
         var found = false;
 
@@ -281,7 +299,7 @@ internal static class TouchInputPatch
         {
             foreach (var touch in touches)
             {
-                if (touch.Id == _primaryFingerId)
+                if (touch.Id == _primaryFingerId && touch.Id != hudFinger && keyboardFinger?.Invoke(touch.Id) != true)
                 {
                     selected = touch;
                     found = true;
@@ -294,7 +312,7 @@ internal static class TouchInputPatch
         {
             foreach (var touch in touches)
             {
-                if (touch.State == TouchLocationState.Pressed || touch.State == TouchLocationState.Moved)
+                if (touch.Id != hudFinger && keyboardFinger?.Invoke(touch.Id) != true && (touch.State == TouchLocationState.Pressed || touch.State == TouchLocationState.Moved))
                 {
                     selected = touch;
                     _primaryFingerId = touch.Id;
@@ -326,7 +344,7 @@ internal static class TouchInputPatch
         return true;
     }
 
-    private static void ApplyTouchToPlayerInput(Vector2 position, bool pressed)
+    private static void ApplyTouchToPlayerInput(Vector2 position, bool pressed, bool relative)
     {
         var scaledPosition = ScaleTouchPosition(position);
         var scaledX = (int)scaledPosition.X;
@@ -347,10 +365,13 @@ internal static class TouchInputPatch
         PlayerInput.MouseInfo = mouseState;
 
         var changed = scaledX != oldMouse.X || scaledY != oldMouse.Y || mouseState.LeftButton != oldMouse.LeftButton;
-        if (changed)
+        if (changed || relative)
         {
             PlayerInput.MouseX = scaledX;
             PlayerInput.MouseY = scaledY;
+        }
+        if (changed)
+        {
             if (!PlayerInput.PreventFirstMousePositionGrab)
             {
                 PlayerInput.SettingsForUI.SetCursorMode(CursorMode.Mouse);

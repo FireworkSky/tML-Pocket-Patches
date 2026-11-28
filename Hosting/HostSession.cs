@@ -80,8 +80,16 @@ internal static class HostSession
             DisposeHooks();
             UnavailableReason = ex.Message;
             Patcher.Log("Integrated hosting disabled; hook installation was rolled back.", ex);
-            HostMenuPatches.InstallEntry(AddHook);
-            HostCommandPatch.Install(AddHook);
+            try
+            {
+                HostMenuPatches.InstallEntry(AddHook);
+                HostCommandPatch.Install(AddHook);
+            }
+            catch (Exception fallbackError)
+            {
+                DisposeHooks();
+                Patcher.Log("Could not install the hosting availability messages.", fallbackError);
+            }
         }
     }
 

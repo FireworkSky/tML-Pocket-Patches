@@ -1,6 +1,4 @@
 using System;
-using System.Reflection;
-using System.Runtime.InteropServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Terraria;
@@ -9,40 +7,12 @@ namespace MobileLauncher.Patches.Rendering;
 
 internal static class FullscreenPresentPatch
 {
-    private static string _lastPresentSignature = "";
+    private readonly record struct PresentSizes(
+        Point Surface, Point Backbuffer, Point Viewport, Point Preferred, Point Screen,
+        Point? ScreenTarget, Point? TileTarget);
+
+    private static PresentSizes? _lastPresentSizes;
     private static int _presentLogCount;
-    private static readonly FieldInfo? GraphicsDeviceHandle = typeof(GraphicsDevice).GetField(
-        "GLDevice",
-        BindingFlags.Instance | BindingFlags.NonPublic
-    );
-
-    [DllImport("libEGL.so", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr eglGetCurrentDisplay();
-
-    [DllImport("libEGL.so", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr eglGetCurrentSurface(int readDraw);
-
-    [DllImport("libEGL.so", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int eglQuerySurface(IntPtr display, IntPtr surface, int attribute, out int value);
-
-    internal static bool TryGetCurrentSurfaceSize(out int width, out int height)
-    {
-        width = 0;
-        height = 0;
-        try
-        {
-            IntPtr display = eglGetCurrentDisplay();
-            IntPtr surface = eglGetCurrentSurface(0x3059); // EGL_DRAW
-            return display != IntPtr.Zero && surface != IntPtr.Zero &&
-                   eglQuerySurface(display, surface, 0x3057, out width) != 0 &&
-                   eglQuerySurface(display, surface, 0x3056, out height) != 0 &&
-                   width > 0 && height > 0;
-        }
-        catch
-        {
-            return false;
-        }
-    }
 
     internal static bool SynchronizeDrawableSize(IntPtr window, int width, int height)
     {
@@ -66,83 +36,65 @@ internal static class FullscreenPresentPatch
     public static void ResetPrefix(PresentationParameters presentationParameters)
     {
         if (SDL2.SDL.SDL_GetCurrentVideoDriver() == "Android" &&
-            TryGetCurrentSurfaceSize(out int width, out int height))
+            EglSurfaceSize.TryGetCurrentSurfaceSize(out int width, out int height))
         {
             SynchronizeDrawableSize(presentationParameters.DeviceWindowHandle, width, height);
         }
     }
 
-    public static bool PresentPrefix(GraphicsDevice __instance, out bool presented)
+    public static bool PresentPrefix(GraphicsDevice device, out bool presented)
     {
         presented = false;
         try
         {
-            if (SDL2.SDL.SDL_GetCurrentVideoDriver() != "Android" || GraphicsDeviceHandle == null)
+            if (SDL2.SDL.SDL_GetCurrentVideoDriver() != "Android" ||
+                !EglSurfaceSize.TryGetCurrentSurfaceSize(out int width, out int height))
             {
                 return true;
             }
 
-            if (!TryGetCurrentSurfaceSize(out int width, out int height))
-            {
-                return true;
-            }
-
-            var device = (IntPtr)(GraphicsDeviceHandle.GetValue(__instance) ?? IntPtr.Zero);
-            if (device == IntPtr.Zero)
-            {
-                return true;
-            }
-
-            if (SynchronizeDrawableSize(__instance.PresentationParameters.DeviceWindowHandle, width, height))
+            var parameters = device.PresentationParameters;
+            if (SynchronizeDrawableSize(parameters.DeviceWindowHandle, width, height))
             {
                 // The initial device or a recreated Surface may precede a managed Reset.
                 // Rebuild with the corrected drawable size, then redraw on the next frame.
-                __instance.Reset(__instance.PresentationParameters);
-                _lastPresentSignature = "";
+                device.Reset(parameters);
+                _lastPresentSizes = null;
                 return false;
             }
 
             if (_presentLogCount < 20)
             {
-                var viewport = __instance.Viewport;
-                var scissor = __instance.ScissorRectangle;
-                var parameters = __instance.PresentationParameters;
+                var viewport = device.Viewport;
                 var manager = Main.graphics;
-                int preferredWidth = manager?.PreferredBackBufferWidth ?? -1;
-                int preferredHeight = manager?.PreferredBackBufferHeight ?? -1;
-                string screenTargetSize = Main.screenTarget != null
-                    ? $"{Main.screenTarget.Width}x{Main.screenTarget.Height}"
-                    : "null";
-                string tileTargetSize = Main.instance?.tileTarget != null
-                    ? $"{Main.instance.tileTarget.Width}x{Main.instance.tileTarget.Height}"
-                    : "null";
-                string signature =
-                    $"{width}x{height}|{parameters.BackBufferWidth}x{parameters.BackBufferHeight}|" +
-                    $"{viewport.Width}x{viewport.Height}|{preferredWidth}x{preferredHeight}|" +
-                    $"{Main.screenWidth}x{Main.screenHeight}|{screenTargetSize}|{tileTargetSize}";
-                if (signature != _lastPresentSignature)
+                var screenTarget = Main.screenTarget;
+                var tileTarget = Main.instance?.tileTarget;
+                var sizes = new PresentSizes(
+                    new Point(width, height),
+                    new Point(parameters.BackBufferWidth, parameters.BackBufferHeight),
+                    new Point(viewport.Width, viewport.Height),
+                    new Point(manager?.PreferredBackBufferWidth ?? -1, manager?.PreferredBackBufferHeight ?? -1),
+                    new Point(Main.screenWidth, Main.screenHeight),
+                    screenTarget is null ? null : new Point(screenTarget.Width, screenTarget.Height),
+                    tileTarget is null ? null : new Point(tileTarget.Width, tileTarget.Height));
+                if (sizes != _lastPresentSizes)
                 {
-                    _lastPresentSignature = signature;
+                    _lastPresentSizes = sizes;
                     _presentLogCount++;
+                    var scissor = device.ScissorRectangle;
                     Console.WriteLine(
                         $"[TModLoaderFullscreenPatch] Present surface={width}x{height}, " +
                         $"backbuffer={parameters.BackBufferWidth}x{parameters.BackBufferHeight}, " +
                         $"viewport={viewport.X},{viewport.Y} {viewport.Width}x{viewport.Height}, " +
                         $"scissor={scissor.Width}x{scissor.Height}, " +
-                        $"preferred={preferredWidth}x{preferredHeight}, " +
-                        $"screen={Main.screenWidth}x{Main.screenHeight}, " +
-                        $"screenTarget={screenTargetSize}, tileTarget={tileTargetSize}."
+                        $"preferred={sizes.Preferred.X}x{sizes.Preferred.Y}, " +
+                        $"screen={sizes.Screen.X}x{sizes.Screen.Y}, " +
+                        $"screenTarget={FormatSize(sizes.ScreenTarget)}, tileTarget={FormatSize(sizes.TileTarget)}."
                     );
                 }
             }
 
-            var destination = new Rectangle(0, 0, width, height);
-            FNA3D.FNA3D_SwapBuffers(
-                device,
-                IntPtr.Zero,
-                ref destination,
-                __instance.PresentationParameters.DeviceWindowHandle
-            );
+            device.Present(null, new Rectangle(0, 0, width, height), parameters.DeviceWindowHandle);
             presented = true;
             return false;
         }
@@ -152,4 +104,6 @@ internal static class FullscreenPresentPatch
             return true;
         }
     }
+
+    private static string FormatSize(Point? size) => size is Point value ? $"{value.X}x{value.Y}" : "null";
 }

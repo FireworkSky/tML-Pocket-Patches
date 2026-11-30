@@ -1,10 +1,12 @@
 using System;
 using System.Linq;
 using System.Reflection;
+using Microsoft.Xna.Framework;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using MonoMod.Cil;
 using Terraria;
+using Terraria.DataStructures;
 
 namespace MobileLauncher.Patches.Hosting;
 
@@ -33,6 +35,17 @@ internal static class HostVisualPatches
         InstallMethod(install, "SubmitSignText", (0x0037, 1));
         InstallMethod(install, "GUIChatDrawInner", (0x1933, 0));
         InstallMethod(install, "get_ShouldPVPDraw", (0x0000, 1));
+
+        // These factories discard local effects on a headless server. An integrated
+        // host has a camera and draws the same combat text and particles as a client.
+        install(HostSession.Method(typeof(CombatText), nameof(CombatText.NewText), typeof(Rectangle),
+            typeof(Color), typeof(string), typeof(bool), typeof(bool)), il => ProjectReads(il, new[] { (0x0000, 0) }));
+        install(HostSession.Method(typeof(Dust), nameof(Dust.NewDust), typeof(Vector2), typeof(int),
+            typeof(int), typeof(int), typeof(float), typeof(float), typeof(int), typeof(Color), typeof(float)),
+            il => ProjectReads(il, new[] { (0x0049, 0) }));
+        install(HostSession.Method(typeof(Gore), nameof(Gore.NewGore), typeof(IEntitySource), typeof(Vector2),
+            typeof(Vector2), typeof(int), typeof(float)), il => ProjectReads(il, new[] { (0x0000, 0) }));
+        install(HostSession.Method(typeof(Gore), nameof(Gore.Update)), il => ProjectReads(il, new[] { (0x0000, 0) }));
     }
 
     private static void InstallMethod(Action<MethodInfo, ILContext.Manipulator> install,

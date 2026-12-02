@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using MobileLauncher.Bootstrap.Platform;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using MonoMod.Cil;
@@ -30,7 +31,15 @@ public static class Patcher
     private static readonly List<IDisposable> hooks = new();
     private static readonly FramePacer pacer = new(120);
     private static ILHook? timingHook;
+    private static IAndroidBridge? bridge;
+    private static int lastNativeTargetFps;
     internal static string? LastError { get; private set; }
+
+    internal static void AttachBridge(IAndroidBridge? androidBridge)
+    {
+        bridge = androidBridge;
+        lastNativeTargetFps = 0;
+    }
 
     public static int Initialize(IntPtr arg, int sizeBytes)
     {
@@ -62,6 +71,18 @@ public static class Patcher
 
     private static bool IsForeground => !Main.dedServ && Main.instance?.IsActive == true;
 
+    internal static int ActiveTargetFps => timingHook != null && IsForeground ? 120 : 60;
+
+    private static bool IsNativeFramePacingActive() => bridge?.IsFramePacingActive == true;
+
+    private static void SyncNativeTargetFps(int fps)
+    {
+        var currentBridge = bridge;
+        if (currentBridge == null || lastNativeTargetFps == fps) return;
+        lastNativeTargetFps = fps;
+        currentBridge.SetTargetFrameRate(fps);
+    }
+
     private static void LoadContent(LoadOrig orig, CancellationToken token)
     {
         RemoveTiming();
@@ -71,11 +92,13 @@ public static class Patcher
         try
         {
             timingHook = new ILHook(Method(typeof(Main), "DoUpdate", typeof(GameTime).MakeByRefType()), UseNativeAccumulator);
-            Console.WriteLine($"[TModLoaderFrameRatePatch] Ready: foreground render cap=120 FPS, native simulation=60 Hz; tML MVID={typeof(Main).Module.ModuleVersionId}.");
+            SyncNativeTargetFps(ActiveTargetFps);
+            bool nativePacing = IsNativeFramePacingActive();
+            Console.WriteLine($"[TModLoaderFrameRatePatch] Ready: foreground render cap=120 FPS, native simulation=60 Hz, pacing={(nativePacing ? "swappy" : "cpu-fallback")}; tML MVID={typeof(Main).Module.ModuleVersionId}.");
             Main.QueueMainThreadAction(() =>
             {
                 if (timingHook == null || Main.graphics == null) return;
-                Main.graphics.SynchronizeWithVerticalRetrace = false;
+                Main.graphics.SynchronizeWithVerticalRetrace = IsNativeFramePacingActive();
                 Main.graphics.ApplyChanges();
             });
         }
@@ -98,6 +121,7 @@ public static class Patcher
         timingHook?.Dispose();
         timingHook = null;
         pacer.Reset();
+        SyncNativeTargetFps(60);
     }
 
     private static void UseNativeAccumulator(ILContext il)
@@ -125,9 +149,10 @@ public static class Patcher
 
     private static void Tick(TickOrig orig, Game game)
     {
+        SyncNativeTargetFps(ActiveTargetFps);
         if (timingHook != null && game is Main && IsForeground)
         {
-            pacer.WaitForNextFrame();
+            pacer.WaitForNextFrame(IsNativeFramePacingActive());
             game.IsFixedTimeStep = false;
         }
         else pacer.Reset();
@@ -137,12 +162,16 @@ public static class Patcher
     private static void Prepare(PrepareOrig orig, GraphicsDeviceManager manager, object sender, PreparingDeviceSettingsEventArgs args)
     {
         orig(manager, sender, args);
-        if (timingHook != null && !Main.dedServ) args.GraphicsDeviceInformation.PresentationParameters.PresentationInterval = PresentInterval.Immediate;
+        if (timingHook != null && !Main.dedServ)
+            args.GraphicsDeviceInformation.PresentationParameters.PresentationInterval =
+                IsNativeFramePacingActive() ? PresentInterval.One : PresentInterval.Immediate;
     }
 
     private static void Reset(ResetOrig orig, GraphicsDevice device, PresentationParameters parameters, GraphicsAdapter adapter)
     {
-        if (timingHook != null && !Main.dedServ) parameters.PresentationInterval = PresentInterval.Immediate;
+        if (timingHook != null && !Main.dedServ)
+            parameters.PresentationInterval =
+                IsNativeFramePacingActive() ? PresentInterval.One : PresentInterval.Immediate;
         orig(device, parameters, adapter);
     }
 
@@ -152,5 +181,7 @@ public static class Patcher
         foreach (var hook in hooks.AsEnumerable().Reverse()) hook.Dispose();
         hooks.Clear();
         pacer.Reset();
+        bridge = null;
+        lastNativeTargetFps = 0;
     }
 }

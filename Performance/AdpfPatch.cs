@@ -39,7 +39,7 @@ public static class AdpfPatch
     private static long _frameWorkStartTimestamp;
     private static int _loadingDepth;
     private static int _framesSinceReport;
-    private static long _windowMaxNanos;
+    private static long _smoothedWorkNanos;
 
     public static AndroidThermalPressure CurrentThermalPressure =>
         _bridge?.GetThermalPressure() ?? AndroidThermalPressure.Normal;
@@ -79,7 +79,7 @@ public static class AdpfPatch
                 _bridge = bridge;
                 _frameTimingEnabled = frameTimingEnabled;
                 _framesSinceReport = 0;
-                _windowMaxNanos = 0;
+                _smoothedWorkNanos = 0;
                 _frameWorkStartTimestamp = 0;
                 _loadingDepth = 0;
                 Hooks.AddRange(createdHooks);
@@ -107,7 +107,7 @@ public static class AdpfPatch
             _bridge = null;
             _frameTimingEnabled = false;
             _framesSinceReport = 0;
-            _windowMaxNanos = 0;
+            _smoothedWorkNanos = 0;
             _frameWorkStartTimestamp = 0;
             _loadingDepth = 0;
             toDispose = Hooks.AsEnumerable().Reverse().ToList();
@@ -143,23 +143,34 @@ public static class AdpfPatch
         }
 
         long actualNanos = (long)((double)elapsedTicks * 1_000_000_000.0 / Stopwatch.Frequency);
-        if (actualNanos > _windowMaxNanos)
-        {
-            _windowMaxNanos = actualNanos;
-        }
+        long smoothedNanos = UpdateSmoothedWorkNanos(_smoothedWorkNanos, actualNanos);
+        _smoothedWorkNanos = smoothedNanos;
 
-        // Report every 4th frame (window max) or immediately on a frame spike (>=85% of budget, capped at 14 ms).
+        // Report every 4th frame (smoothed EMA), or immediately on a sustained spike (>=85% of budget, capped at 14 ms),
+        // avoiding unnecessary big-core thermal boost from isolated single-frame hiccups.
         int targetFps = FrameRate.Patcher.ActiveTargetFps;
         long targetNanos = (1_000_000_000L + targetFps / 2) / targetFps;
         long spikeThresholdNanos = Math.Min(SpikeThresholdNanos, targetNanos * 85 / 100);
-        if (++_framesSinceReport < ReportCadenceFrames && actualNanos < spikeThresholdNanos)
+        if (++_framesSinceReport < ReportCadenceFrames && smoothedNanos < spikeThresholdNanos)
         {
             return;
         }
 
-        bridge.ReportFrameWorkDuration(targetNanos, _windowMaxNanos);
+        bridge.ReportFrameWorkDuration(targetNanos, smoothedNanos);
         _framesSinceReport = 0;
-        _windowMaxNanos = 0;
+    }
+
+    internal static long UpdateSmoothedWorkNanos(long currentEma, long sampleNanos)
+    {
+        if (currentEma <= 0)
+        {
+            return sampleNanos;
+        }
+
+        // Fast ramp-up (3/8) on real load increases; gentle decay (1/8) so clocks settle smoothly without heat bouncing.
+        return sampleNanos > currentEma
+            ? currentEma + ((sampleNanos - currentEma) * 3) / 8
+            : currentEma - ((currentEma - sampleNanos) / 8);
     }
 
     private static MethodInfo Method(Type type, string name, params Type[] args) =>

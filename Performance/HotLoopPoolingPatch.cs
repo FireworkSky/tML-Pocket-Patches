@@ -562,7 +562,20 @@ public static class HotLoopPoolingPatch
     private static bool TryInstallUiTextureAvailableCache(List<IDisposable> created, DetourConfig hookOrder)
     {
         Type? assetsType = FindLoadedType("MobileJoystick.UiTextureAssets");
-        MethodInfo? getter = assetsType?.GetMethod("get_Available", AnyFlags, null, Type.EmptyTypes, null);
+        if (assetsType is null)
+        {
+            return false;
+        }
+
+        // Modern MobileLauncher.Gameplay already caches UiTextureAssets.Available in a
+        // static readonly bool field; wrapping it in a MonoMod SyncProxy adds ~650ms overhead.
+        FieldInfo? cachedField = assetsType.GetField("IsAvailable", AnyFlags);
+        if (cachedField is not null && cachedField.IsStatic && cachedField.IsInitOnly && cachedField.FieldType == typeof(bool))
+        {
+            return false;
+        }
+
+        MethodInfo? getter = assetsType.GetMethod("get_Available", AnyFlags, null, Type.EmptyTypes, null);
         if (getter is null || getter.ReturnType != typeof(bool) || !getter.IsStatic)
         {
             return false;

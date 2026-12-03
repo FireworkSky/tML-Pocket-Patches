@@ -113,6 +113,7 @@ public static class ParallelAndLockPatch
         private readonly ConcurrentDictionary<string, IAsset> _loadedCache = new(StringComparer.Ordinal);
         private volatile bool _cacheEnabled;
         private int _reloading;
+        private int _cachedCount;
 
         public CachedAssetRepository(AssetReaderCollection? readers, IEnumerable<IContentSource>? sources = null)
             : base(readers, sources)
@@ -128,6 +129,7 @@ public static class ParallelAndLockPatch
                 {
                     _cacheEnabled = false;
                     _loadedCache.Clear();
+                    Interlocked.Exchange(ref _cachedCount, 0);
                 }
                 else
                 {
@@ -136,11 +138,15 @@ public static class ParallelAndLockPatch
             }
         }
 
-        internal int CachedEntryCount => _loadedCache.Count;
+        internal int CachedEntryCount => Volatile.Read(ref _cachedCount);
 
         internal long CacheHits;
 
-        internal void ClearCache() => _loadedCache.Clear();
+        internal void ClearCache()
+        {
+            _loadedCache.Clear();
+            Interlocked.Exchange(ref _cachedCount, 0);
+        }
 
         public override Asset<T> Request<T>(string assetName, AssetRequestMode mode = AssetRequestMode.AsyncLoad)
         {
@@ -164,9 +170,16 @@ public static class ParallelAndLockPatch
                 !string.IsNullOrEmpty(assetName) &&
                 asset.State == AssetState.Loaded &&
                 !asset.IsDisposed &&
-                (_loadedCache.Count < MaxCachedAssetsPerRepo || _loadedCache.ContainsKey(assetName)))
+                (Volatile.Read(ref _cachedCount) < MaxCachedAssetsPerRepo || _loadedCache.ContainsKey(assetName)))
             {
-                _loadedCache[assetName] = asset;
+                if (_loadedCache.TryAdd(assetName, asset))
+                {
+                    Interlocked.Increment(ref _cachedCount);
+                }
+                else
+                {
+                    _loadedCache[assetName] = asset;
+                }
             }
 
             return asset;
@@ -176,6 +189,7 @@ public static class ParallelAndLockPatch
         {
             Interlocked.Increment(ref _reloading);
             _loadedCache.Clear();
+            Interlocked.Exchange(ref _cachedCount, 0);
             try
             {
                 base.SetSources(sources, mode);
@@ -183,6 +197,7 @@ public static class ParallelAndLockPatch
             finally
             {
                 _loadedCache.Clear();
+                Interlocked.Exchange(ref _cachedCount, 0);
                 Interlocked.Decrement(ref _reloading);
             }
         }
@@ -191,6 +206,7 @@ public static class ParallelAndLockPatch
         {
             _cacheEnabled = false;
             _loadedCache.Clear();
+            Interlocked.Exchange(ref _cachedCount, 0);
             base.Dispose(disposing);
         }
     }

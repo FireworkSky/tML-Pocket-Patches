@@ -83,7 +83,7 @@ public static class TileDrawBatchPatch
     private static Func<TileDrawing, Dictionary<Point, int>>? _getDisplayDollPositions;
     private static Func<TileDrawing, int[]>? _getSpecialsCount;
 
-    internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
+    internal static IReadOnlyList<IDisposable> Install(PerfConfig config, bool deferTileBatchBegin = true)
     {
         ArgumentNullException.ThrowIfNull(config);
 
@@ -105,23 +105,26 @@ public static class TileDrawBatchPatch
 
             if (TryEnsureTileBatchAccessors())
             {
-                MethodInfo beginMethod = PerfPatchManager.Method(
-                    typeof(TileBatch),
-                    nameof(TileBatch.Begin),
-                    typeof(SpriteSortMode),
-                    typeof(BlendState),
-                    typeof(SamplerState),
-                    typeof(DepthStencilState),
-                    typeof(RasterizerState),
-                    typeof(Effect),
-                    typeof(Matrix));
+                if (deferTileBatchBegin)
+                {
+                    MethodInfo beginMethod = PerfPatchManager.Method(
+                        typeof(TileBatch),
+                        nameof(TileBatch.Begin),
+                        typeof(SpriteSortMode),
+                        typeof(BlendState),
+                        typeof(SamplerState),
+                        typeof(DepthStencilState),
+                        typeof(RasterizerState),
+                        typeof(Effect),
+                        typeof(Matrix));
 
-                created.Add(new Hook(beginMethod, (TileBatchBeginHook)OnTileBatchBegin, hookOrder));
-                created.Add(new Hook(
-                    PerfPatchManager.Method(typeof(TileBatch), nameof(TileBatch.End)),
-                    (TileBatchEndHook)OnTileBatchEnd,
-                    hookOrder));
-                deferredTileBatch = true;
+                    created.Add(new Hook(beginMethod, (TileBatchBeginHook)OnTileBatchBegin, hookOrder));
+                    created.Add(new Hook(
+                        PerfPatchManager.Method(typeof(TileBatch), nameof(TileBatch.End)),
+                        (TileBatchEndHook)OnTileBatchEnd,
+                        hookOrder));
+                    deferredTileBatch = true;
+                }
 
                 if (_getSpriteBatchVertexBuffer is not null)
                 {

@@ -119,7 +119,7 @@ internal static class GcTuningPatch
         orig(token);
         if (!Main.dedServ)
         {
-            RequestSafeBoundaryCollect("mod-load", force: true);
+            RequestSafeBoundaryCollect("mod-load", force: true, compact: true);
         }
     }
 
@@ -129,7 +129,7 @@ internal static class GcTuningPatch
         bool result = orig();
         if (!Main.dedServ)
         {
-            RequestSafeBoundaryCollect("mod-unload", force: true);
+            RequestSafeBoundaryCollect("mod-unload", force: true, compact: true);
         }
         return result;
     }
@@ -187,7 +187,7 @@ internal static class GcTuningPatch
         orig(threadContext);
         if (!Main.dedServ)
         {
-            RequestSafeBoundaryCollect("world-exit", force: true);
+            RequestSafeBoundaryCollect("world-exit", force: true, compact: true);
         }
     }
 
@@ -246,7 +246,7 @@ internal static class GcTuningPatch
         }
     }
 
-    private static void RequestSafeBoundaryCollect(string reason, bool force)
+    private static void RequestSafeBoundaryCollect(string reason, bool force, bool compact = false)
     {
         long now = Environment.TickCount64;
         long minInterval = force ? MinForcedBoundaryIntervalMs : MinSoftBoundaryIntervalMs;
@@ -258,6 +258,17 @@ internal static class GcTuningPatch
                 return;
             }
             _lastCollectTickMs = now;
+        }
+
+        if (compact)
+        {
+            // Loading-screen boundaries can safely pay a blocking LOH compaction to reclaim mod RSS.
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GC.Collect(2, GCCollectionMode.Optimized, blocking: true);
+            Console.WriteLine($"[MobilePerfGC] Triggered blocking compacting Gen2+LOH collect ({reason}); latency={GCSettings.LatencyMode}.");
+            return;
         }
 
         GC.Collect(2, GCCollectionMode.Optimized, blocking: false);

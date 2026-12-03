@@ -33,6 +33,22 @@ internal static class HostInteractionPatches
     private static void SendData(SendOrig orig, int type, int to, int ignore, NetworkText text, int number,
         float n2, float n3, float n4, int n5, int n6, int n7)
     {
+        // The server retires the source slot after distributing personal loot.
+        // Our local player has no receiving client to materialize its copy.
+        if (HostSession.IsHosting && type == MessageID.InstancedItem && to == Main.myPlayer)
+        {
+            Item source = Main.item[number];
+            int slot = Item.NewItem(source.GetSource_FromThis(), source.Center, source, noBroadcast: true);
+            if (slot < Main.maxItems)
+            {
+                Item drop = Main.item[slot];
+                drop.playerIndexTheItemIsReservedFor = to;
+                drop.keepTime = Main.timeItemSlotCannotBeReusedFor[number];
+                orig(MessageID.SyncItem, -1, -1, null, slot, 0, 0, 0, 0, 0, 0);
+                orig(MessageID.ItemOwner, -1, -1, null, slot, 0, 0, 0, 0, 0, 0);
+            }
+            return;
+        }
         // TrySyncingMyPlayer ends inventory deltas with this client-to-server
         // acknowledgement. The shared host inventory already is authoritative;
         // guests have no handler for packet 138 and must only receive the deltas.

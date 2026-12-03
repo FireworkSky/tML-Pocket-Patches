@@ -46,6 +46,10 @@ internal static class HostVisualPatches
         install(HostSession.Method(typeof(Gore), nameof(Gore.NewGore), typeof(IEntitySource), typeof(Vector2),
             typeof(Vector2), typeof(int), typeof(float)), il => ProjectReads(il, new[] { (0x0000, 0) }));
         install(HostSession.Method(typeof(Gore), nameof(Gore.Update)), il => ProjectReads(il, new[] { (0x0000, 0) }));
+        install(HostSession.Method(typeof(Lighting), nameof(Lighting.AddLight), typeof(int), typeof(int),
+            typeof(float), typeof(float), typeof(float)), il => ProjectReads(il, new[] { (0x0007, 0) }));
+        install(HostSession.Method(typeof(PopupText), nameof(PopupText.NewText), typeof(PopupTextContext),
+            typeof(Item), typeof(int), typeof(bool), typeof(bool)), il => ProjectReads(il, new[] { (0x001b, 0) }));
     }
 
     private static void InstallMethod(Action<MethodInfo, ILContext.Manipulator> install,

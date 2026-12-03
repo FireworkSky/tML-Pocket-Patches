@@ -31,6 +31,7 @@ internal static class HostSession
     private static SessionState state;
     private static HostTransport transport;
     private static Snapshot snapshot;
+    private static Action restoreBossChecklistRecords;
     private static int hostSlot;
     private static bool broadcasting;
     private static int syncFrame;
@@ -170,6 +171,7 @@ internal static class HostSession
             Array.Clear(Main.countsAsHostForGameplay);
             Main.countsAsHostForGameplay[hostSlot] = true;
             Main.clientPlayer = Main.LocalPlayer.clientClone();
+            restoreBossChecklistRecords = BossChecklistHostRecords.Open();
             syncFrame = 0;
             lastPosition = Main.LocalPlayer.position;
             lastVelocity = Main.LocalPlayer.velocity;
@@ -230,6 +232,8 @@ internal static class HostSession
         finally
         {
             transport = null;
+            Cleanup(() => restoreBossChecklistRecords?.Invoke());
+            restoreBossChecklistRecords = null;
             snapshot.Restore();
             snapshot = null;
             state = SessionState.Idle;

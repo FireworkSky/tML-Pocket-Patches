@@ -166,6 +166,11 @@ internal static class TouchInputPatch
 
     private static bool ShouldShowMouseCursor()
     {
+        if (PlayerInput.UsingGamepad)
+        {
+            return true;
+        }
+
         RefreshAppContextCacheIfNeeded();
         return _cachedShowMouseCursor;
     }
@@ -407,9 +412,17 @@ internal static class TouchInputPatch
                         _hasNativeMouse = true;
                     }
 
-                    if (hwAnyButton || hwMoved || hwScrolled || _usingHardwareMouse)
+                    if (hwAnyButton || hwMoved || hwScrolled)
                     {
                         _usingHardwareMouse = true;
+                        _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
+                    }
+                    else if (PlayerInput.UsingGamepad)
+                    {
+                        _usingHardwareMouse = false;
+                    }
+                    else if (_usingHardwareMouse)
+                    {
                         _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
                     }
                 }
@@ -421,7 +434,7 @@ internal static class TouchInputPatch
                 SDL2.SDL.SDL_ShowCursor(0);
                 _nativeCursorHidden = true;
             }
-            ApplyTouchToPlayerInput(position, pressed, pointer.HasValue, nativeMouse);
+            ApplyTouchToPlayerInput(position, pressed, pointer.HasValue, nativeMouse, _touchInputActive || _usingHardwareMouse);
             if (pressed) _pressedSamples++; else _releasedSamples++;
             bool edge = pressed != _lastDiagnosticPressed;
             _lastDiagnosticPressed = pressed;
@@ -469,7 +482,7 @@ internal static class TouchInputPatch
 
     public static void MouseGetStatePostfix(ref MouseState __result)
     {
-        if (_usingHardwareMouse && !_touchInputActive)
+        if ((_usingHardwareMouse || PlayerInput.UsingGamepad) && !_touchInputActive)
         {
             return;
         }
@@ -567,8 +580,16 @@ internal static class TouchInputPatch
         return true;
     }
 
-    private static void ApplyTouchToPlayerInput(Vector2 position, bool pressed, bool relative, MouseState nativeMouse)
+    private static void ApplyTouchToPlayerInput(Vector2 position, bool pressed, bool relative, MouseState nativeMouse, bool hasPointerInput)
     {
+        if (!hasPointerInput && PlayerInput.UsingGamepad)
+        {
+            // Keep Terraria's gamepad UI navigation cursor and input mode intact while touch and hardware mouse are idle.
+            PlayerInput.MouseInfoOld = PlayerInput.MouseInfo;
+            PlayerInput.MouseKeys.Clear();
+            PlayerInput.Triggers.Current.UsedMovementKey = false;
+            return;
+        }
         var scaledPosition = ScaleTouchPosition(position);
         var scaledX = (int)scaledPosition.X;
         var scaledY = (int)scaledPosition.Y;

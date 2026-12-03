@@ -111,7 +111,7 @@ public static class SpriteBatchFastPathPatch
     internal static long PrepEffectAppliesSkippedCount;
     internal static long CustomEffectAppliesSkippedCount;
 
-    internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
+    internal static IReadOnlyList<IDisposable> Install(PerfConfig config, bool skipPrepEffectApply = true)
     {
         ArgumentNullException.ThrowIfNull(config);
 
@@ -186,16 +186,19 @@ public static class SpriteBatchFastPathPatch
 
             if (canTrackEffectState)
             {
-                MethodInfo prepRenderStateMethod = PerfPatchManager.Method(typeof(SpriteBatch), "PrepRenderState");
-                GuardedHookResult prepResult = IlConflictGuard.TryInstallILHook(
-                    "SpriteBatch.SkipRedundantPrepEffectApply",
-                    prepRenderStateMethod,
-                    TryApplyPrepRenderStateFastPath,
-                    config: hookOrder);
-                if (prepResult.Hook is not null)
+                if (skipPrepEffectApply)
                 {
-                    created.Add(prepResult.Hook);
-                    prepApplyInstalled = true;
+                    MethodInfo prepRenderStateMethod = PerfPatchManager.Method(typeof(SpriteBatch), "PrepRenderState");
+                    GuardedHookResult prepResult = IlConflictGuard.TryInstallILHook(
+                        "SpriteBatch.SkipRedundantPrepEffectApply",
+                        prepRenderStateMethod,
+                        TryApplyPrepRenderStateFastPath,
+                        config: hookOrder);
+                    if (prepResult.Hook is not null)
+                    {
+                        created.Add(prepResult.Hook);
+                        prepApplyInstalled = true;
+                    }
                 }
 
                 MethodInfo drawPrimitivesMethod = PerfPatchManager.Method(
@@ -302,6 +305,14 @@ public static class SpriteBatchFastPathPatch
 
     internal static bool TrySkipUnchangedSpriteEffectApply(SpriteBatch self)
     {
+        // Never elide TileBatch's internal SpriteBatch effect apply; TileBatch relies on
+        // its empty SpriteBatch flush to bind effect/buffer state for raw tile draws.
+        if (ReferenceEquals(self, _mainTileBatchSpriteBatch) ||
+            (_hasExtraTileBatchSpriteBatches && _extraTileBatchSpriteBatches.TryGetValue(self, out _)))
+        {
+            return false;
+        }
+
         Effect? spriteEffect = _getSpriteEffect?.Invoke(self);
         if (spriteEffect is null)
         {

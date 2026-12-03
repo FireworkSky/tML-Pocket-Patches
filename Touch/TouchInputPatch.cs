@@ -38,6 +38,8 @@ internal static class TouchInputPatch
     private static bool _touchInputActive;
     private static bool _usingHardwareMouse;
     private static bool _hasNativeMouse;
+    private static MouseState _lastNativeMouseState;
+    private static long _nextIdleMousePollMs;
     private static int _lastNativeMouseX, _lastNativeMouseY, _lastNativeScrollWheel;
     [ThreadStatic] private static bool _samplingNativeMouse;
     private static long _activeTouchDevice;
@@ -55,6 +57,13 @@ internal static class TouchInputPatch
     private static bool _lastDiagnosticPressed;
     private static bool _lastFinalPressed;
     private static long _pressedSamples, _releasedSamples, _finalPressedSamples;
+    private static bool _hadTouches;
+    private static bool _nativeCursorHidden;
+    private static long _nextAppContextRefreshMs;
+    private static bool _cachedShowMouseCursor;
+    private static Func<(Vector2 Position, bool Pressed)?>? _cachedTrackpadInput;
+    private static Func<int?>? _cachedFpsFinger;
+    private static Func<int, bool>? _cachedKeyboardFinger;
 
     public static void Apply(List<IDisposable> hooks, Assembly tModLoaderAssembly)
     {
@@ -141,8 +150,25 @@ internal static class TouchInputPatch
             ShouldShowMouseCursor() ? next() : null);
     }
 
-    private static bool ShouldShowMouseCursor() =>
-        AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var visible) && visible;
+    private static void RefreshAppContextCacheIfNeeded()
+    {
+        long now = Environment.TickCount64;
+        if (now < _nextAppContextRefreshMs)
+        {
+            return;
+        }
+        _nextAppContextRefreshMs = now + 250;
+        _cachedShowMouseCursor = AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var visible) && visible;
+        _cachedTrackpadInput = AppContext.GetData("MobileLauncher.TrackpadInput") as Func<(Vector2 Position, bool Pressed)?>;
+        _cachedFpsFinger = AppContext.GetData("MobileLauncher.FpsFinger") as Func<int?>;
+        _cachedKeyboardFinger = AppContext.GetData("MobileLauncher.KeyboardFinger") as Func<int, bool>;
+    }
+
+    private static bool ShouldShowMouseCursor()
+    {
+        RefreshAppContextCacheIfNeeded();
+        return _cachedShowMouseCursor;
+    }
 
     private static void OnIsMouseVisibleChangedHookImpl(OnIsMouseVisibleChangedOrig orig, bool visible) =>
         HideNativeCursorPrefix();
@@ -236,11 +262,16 @@ internal static class TouchInputPatch
     private static void PollTouchState()
     {
         _pollCount++;
+        long device = GetActiveTouchDevice(out int deviceCount);
+        int count = device == 0 ? 0 : Math.Max(0, Math.Min(SDL2.SDL.SDL_GetNumTouchFingers(device), _touches.Length));
+        ReportPolling(device, count, deviceCount);
+        if (count == 0 && !_hadTouches)
+        {
+            return;
+        }
+
         Array.Copy(_touches, _previousTouches, _touches.Length);
         Array.Clear(_touches, 0, _touches.Length);
-        long device = GetActiveTouchDevice();
-        int count = device == 0 ? 0 : Math.Max(0, Math.Min(SDL2.SDL.SDL_GetNumTouchFingers(device), _touches.Length));
-        ReportPolling(device, count);
         int written = 0;
         for (int i = 0; i < count; i++)
         {
@@ -283,6 +314,7 @@ internal static class TouchInputPatch
             if (!stillDown)
                 _touches[written++] = new TouchLocation(previous.Id, TouchLocationState.Released, previous.Position, previous.State, previous.Position);
         }
+        _hadTouches = written > 0;
         if (Patcher.ShouldTrace("fna-touch"))
         {
             bool edge = false;
@@ -299,11 +331,14 @@ internal static class TouchInputPatch
         }
     }
 
-    private static long GetActiveTouchDevice()
+    private static long GetActiveTouchDevice(out int deviceCount)
     {
         if (_activeTouchDevice != 0 && SDL2.SDL.SDL_GetNumTouchFingers(_activeTouchDevice) > 0)
+        {
+            deviceCount = -1;
             return _activeTouchDevice;
-        var deviceCount = SDL2.SDL.SDL_GetNumTouchDevices();
+        }
+        deviceCount = SDL2.SDL.SDL_GetNumTouchDevices();
         for (int i = 0; i < deviceCount; i++)
         {
             long device = SDL2.SDL.SDL_GetTouchDevice(i);
@@ -324,21 +359,11 @@ internal static class TouchInputPatch
         {
             _mouseInputCalls++;
             if (_mouseInputCalls == 1) Patcher.Log("Terraria input hook running.");
-            var nativeMouse = ReadNativeMouseState();
-            bool hwAnyButton = nativeMouse.LeftButton == ButtonState.Pressed
-                || nativeMouse.RightButton == ButtonState.Pressed
-                || nativeMouse.MiddleButton == ButtonState.Pressed
-                || nativeMouse.XButton1 == ButtonState.Pressed
-                || nativeMouse.XButton2 == ButtonState.Pressed;
-            bool hwMoved = _hasNativeMouse && (nativeMouse.X != _lastNativeMouseX || nativeMouse.Y != _lastNativeMouseY);
-            bool hwScrolled = _hasNativeMouse && nativeMouse.ScrollWheelValue != _lastNativeScrollWheel;
-            _lastNativeMouseX = nativeMouse.X;
-            _lastNativeMouseY = nativeMouse.Y;
-            _lastNativeScrollWheel = nativeMouse.ScrollWheelValue;
-            _hasNativeMouse = true;
 
-            var trackpad = AppContext.GetData("MobileLauncher.TrackpadInput") as Func<(Vector2 Position, bool Pressed)?>;
+            RefreshAppContextCacheIfNeeded();
+            var trackpad = _cachedTrackpadInput;
             var pointer = trackpad?.Invoke();
+            MouseState nativeMouse = _lastNativeMouseState;
             if (pointer is { } sample)
             {
                 _primaryFingerId = NO_FINGER;
@@ -354,15 +379,48 @@ internal static class TouchInputPatch
                 {
                     _usingHardwareMouse = false;
                 }
-                else if (hwAnyButton || hwMoved || hwScrolled || _usingHardwareMouse)
+                else
                 {
-                    _usingHardwareMouse = true;
-                    _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
+                    long nowMs = Environment.TickCount64;
+                    bool shouldPollMouse = _usingHardwareMouse || !_hasNativeMouse || nowMs >= _nextIdleMousePollMs;
+                    bool hwAnyButton = false;
+                    bool hwMoved = false;
+                    bool hwScrolled = false;
+                    if (shouldPollMouse)
+                    {
+                        if (!_usingHardwareMouse)
+                        {
+                            _nextIdleMousePollMs = nowMs + 100;
+                        }
+                        nativeMouse = ReadNativeMouseState();
+                        _lastNativeMouseState = nativeMouse;
+                        hwAnyButton = nativeMouse.LeftButton == ButtonState.Pressed
+                            || nativeMouse.RightButton == ButtonState.Pressed
+                            || nativeMouse.MiddleButton == ButtonState.Pressed
+                            || nativeMouse.XButton1 == ButtonState.Pressed
+                            || nativeMouse.XButton2 == ButtonState.Pressed;
+                        hwMoved = _hasNativeMouse && (nativeMouse.X != _lastNativeMouseX || nativeMouse.Y != _lastNativeMouseY);
+                        hwScrolled = _hasNativeMouse && nativeMouse.ScrollWheelValue != _lastNativeScrollWheel;
+                        _lastNativeMouseX = nativeMouse.X;
+                        _lastNativeMouseY = nativeMouse.Y;
+                        _lastNativeScrollWheel = nativeMouse.ScrollWheelValue;
+                        _hasNativeMouse = true;
+                    }
+
+                    if (hwAnyButton || hwMoved || hwScrolled || _usingHardwareMouse)
+                    {
+                        _usingHardwareMouse = true;
+                        _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
+                    }
                 }
             }
             var position = _lastPosition;
             var pressed = _touchPressed;
-            SDL2.SDL.SDL_ShowCursor(0);
+            if (!_nativeCursorHidden)
+            {
+                SDL2.SDL.SDL_ShowCursor(0);
+                _nativeCursorHidden = true;
+            }
             ApplyTouchToPlayerInput(position, pressed, pointer.HasValue, nativeMouse);
             if (pressed) _pressedSamples++; else _releasedSamples++;
             bool edge = pressed != _lastDiagnosticPressed;
@@ -448,14 +506,15 @@ internal static class TouchInputPatch
     public static bool HideNativeCursorPrefix()
     {
         SDL2.SDL.SDL_ShowCursor(0);
+        _nativeCursorHidden = true;
         return false;
     }
 
     private static bool TryReadTouch(out Vector2 position, out bool pressed)
     {
         var touches = TouchPanel.GetState();
-        int? hudFinger = (AppContext.GetData("MobileLauncher.FpsFinger") as Func<int?>)?.Invoke();
-        var keyboardFinger = AppContext.GetData("MobileLauncher.KeyboardFinger") as Func<int, bool>;
+        int? hudFinger = _cachedFpsFinger?.Invoke();
+        var keyboardFinger = _cachedKeyboardFinger;
         TouchLocation selected = default;
         var found = false;
 
@@ -591,10 +650,14 @@ internal static class TouchInputPatch
         _usingHardwareMouse = false;
     }
 
-    private static void ReportPolling(long device, int fingers)
+    private static void ReportPolling(long device, int fingers, int knownDeviceCount)
     {
-        int devices = SDL2.SDL.SDL_GetNumTouchDevices();
         long now = Environment.TickCount64;
+        if (now < _nextDiagnostic && _lastDeviceCount >= 0 && (fingers == 0 || _reportedFingers) && (knownDeviceCount < 0 || knownDeviceCount == _lastDeviceCount))
+        {
+            return;
+        }
+        int devices = knownDeviceCount >= 0 ? knownDeviceCount : SDL2.SDL.SDL_GetNumTouchDevices();
         if (devices == _lastDeviceCount && now < _nextDiagnostic && (fingers == 0 || _reportedFingers)) return;
         _lastDeviceCount = devices;
         _nextDiagnostic = now + 30000;

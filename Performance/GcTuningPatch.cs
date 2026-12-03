@@ -26,12 +26,15 @@ internal static class GcTuningPatch
 
     private const long MinForcedBoundaryIntervalMs = 1000;
     private const long MinSoftBoundaryIntervalMs = 5000;
+    private const long MemoryPressureCheckIntervalMs = 30000;
+    private const long EmergencyHeapFloorBytes = 1400L * 1024L * 1024L;
 
     private static readonly List<IDisposable> Hooks = new();
     private static readonly object SyncLock = new();
-    private static bool _inActiveGameplay;
+    private static volatile bool _inActiveGameplay;
     private static bool _latencyModeSupported = true;
     private static long _lastCollectTickMs;
+    private static long _lastPressureCheckTickMs;
 
     internal static bool IsInitialized
     {
@@ -143,6 +146,15 @@ internal static class GcTuningPatch
         }
 
         bool activeGameplay = !Main.gameMenu && !Main.gamePaused;
+        if (activeGameplay == _inActiveGameplay)
+        {
+            if (activeGameplay)
+            {
+                CheckActiveGameplayMemoryPressure();
+            }
+            return;
+        }
+
         bool shouldCollect = false;
         bool forceCollect = false;
         string? collectReason = null;
@@ -243,6 +255,31 @@ internal static class GcTuningPatch
         {
             _latencyModeSupported = false;
             Console.WriteLine($"[MobilePerfGC] Failed to restore Interactive latency mode ({reason}): {ex.Message}");
+        }
+    }
+
+    private static void CheckActiveGameplayMemoryPressure()
+    {
+        if ((Main.GameUpdateCount % 1800u) != 0u)
+        {
+            return;
+        }
+        long now = Environment.TickCount64;
+        if (now - _lastPressureCheckTickMs < MemoryPressureCheckIntervalMs)
+        {
+            return;
+        }
+        _lastPressureCheckTickMs = now;
+
+        GCMemoryInfo info = GC.GetGCMemoryInfo();
+        long highThreshold = info.HighMemoryLoadThresholdBytes;
+        // Android keeps system MemoryLoadBytes >=80% via Linux page cache; only intervene
+        // when managed heap itself is genuinely large and system memory pressure is critical.
+        if (highThreshold > 0 &&
+            info.HeapSizeBytes >= EmergencyHeapFloorBytes &&
+            info.MemoryLoadBytes >= (highThreshold / 100L) * 93L)
+        {
+            RequestSafeBoundaryCollect("high-memory-pressure", force: false);
         }
     }
 

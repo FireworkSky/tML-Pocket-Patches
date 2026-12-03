@@ -20,9 +20,12 @@ internal static class FullscreenPresentPatch
         Point? ScreenTarget, Point? TileTarget);
 
     private const long DisplaySizePollIntervalMs = 500;
+    private const long EglSizePollIntervalMs = 250;
+    private const int MaxPresentLogCheckFrames = 300;
 
     private static PresentSizes? _lastPresentSizes;
     private static int _presentLogCount;
+    private static int _presentLogCheckedFrames;
     private static bool? _isAndroidVideoDriver;
     private static SurfaceBackend _surfaceBackend;
     private static GraphicsDevice? _lastDevice;
@@ -40,6 +43,7 @@ internal static class FullscreenPresentPatch
     {
         _lastPresentSizes = null;
         _presentLogCount = 0;
+        _presentLogCheckedFrames = 0;
         _isAndroidVideoDriver = null;
         _surfaceBackend = SurfaceBackend.Unknown;
         _lastDevice = null;
@@ -147,9 +151,24 @@ internal static class FullscreenPresentPatch
             return false;
         }
 
+        if (_surfaceBackend == SurfaceBackend.Egl &&
+            _cachedDisplayWidth > 0 &&
+            _cachedDisplayHeight > 0 &&
+            nowTickMs < _nextDisplayPollTickMs)
+        {
+            isEgl = true;
+            width = _cachedDisplayWidth;
+            height = _cachedDisplayHeight;
+            return true;
+        }
+
         if (probeEgl(out width, out height))
         {
             _surfaceBackend = SurfaceBackend.Egl;
+            _cachedDisplayWidth = width;
+            _cachedDisplayHeight = height;
+            _nextDisplayPollTickMs = nowTickMs + EglSizePollIntervalMs;
+            polledFreshDisplaySize = true;
             isEgl = true;
             return true;
         }
@@ -199,6 +218,7 @@ internal static class FullscreenPresentPatch
         // Always re-query display bounds and drawable size across a device reset.
         _nextDisplayPollTickMs = 0;
         _lastSyncedWindow = IntPtr.Zero;
+        _presentLogCheckedFrames = 0;
         if (presentationParameters.DeviceWindowHandle != _lastWindow)
         {
             _lastWindow = presentationParameters.DeviceWindowHandle;
@@ -244,8 +264,7 @@ internal static class FullscreenPresentPatch
                 return true;
             }
 
-            bool skipDrawableSync = !isEgl &&
-                !polledFreshDisplaySize &&
+            bool skipDrawableSync = !polledFreshDisplaySize &&
                 window != IntPtr.Zero &&
                 window == _lastSyncedWindow &&
                 width == _lastSyncedWidth &&
@@ -257,11 +276,13 @@ internal static class FullscreenPresentPatch
                 // Rebuild with the corrected drawable size, then redraw on the next frame.
                 device.Reset(parameters);
                 _lastPresentSizes = null;
+                _presentLogCheckedFrames = 0;
                 return false;
             }
 
-            if (_presentLogCount < 20)
+            if (_presentLogCount < 20 && _presentLogCheckedFrames < MaxPresentLogCheckFrames)
             {
+                _presentLogCheckedFrames++;
                 var viewport = device.Viewport;
                 var manager = Main.graphics;
                 var screenTarget = Main.screenTarget;

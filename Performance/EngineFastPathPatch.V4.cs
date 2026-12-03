@@ -211,6 +211,7 @@ internal static partial class EngineFastPathPatch
 
     // V6.3: LiquidRenderer dry-viewport skip
     private static Func<LiquidRenderer, Delegate?>? _liquidGetWaveFilters;
+    private static Action<LiquidRenderer, Rectangle>? _liquidSetDrawArea;
     private static bool _liquidScanInitialized;
     private static bool _liquidViewportHasAny = true;
     private static bool _liquidWasActive = true;
@@ -956,6 +957,7 @@ internal static partial class EngineFastPathPatch
             new[] { typeof(SpriteBatch), typeof(Vector2), typeof(bool) },
             null);
         FieldInfo? waveFiltersField = lrType.GetField("WaveFilters", AnyMember);
+        FieldInfo? drawAreaField = lrType.GetField("_drawArea", AnyMember);
 
         if (internalPrepare is null || drawNormal is null || drawShimmer is null)
         {
@@ -963,6 +965,9 @@ internal static partial class EngineFastPathPatch
         }
 
         _liquidGetWaveFilters = waveFiltersField is not null ? EmitFieldGetter<LiquidRenderer, Delegate?>(waveFiltersField) : null;
+        _liquidSetDrawArea = drawAreaField is not null && drawAreaField.FieldType == typeof(Rectangle)
+            ? EmitFieldSetter<LiquidRenderer, Rectangle>(drawAreaField)
+            : null;
         _liquidScanInitialized = false;
         _liquidViewportHasAny = true;
         _liquidWasActive = true;
@@ -997,13 +1002,22 @@ internal static partial class EngineFastPathPatch
             return;
         }
 
-        if (_liquidWasActive || self.GetCachedDrawArea() != drawArea)
+        Rectangle cachedArea = self.GetCachedDrawArea();
+        if (_liquidWasActive ||
+            cachedArea.Width != drawArea.Width ||
+            cachedArea.Height != drawArea.Height ||
+            (_liquidSetDrawArea is null && cachedArea != drawArea))
         {
-            // Prepare the draw area and its backing arrays together on transitions and camera changes.
+            // Prepare the draw area and its backing arrays together on transitions and resize changes.
             _liquidWasActive = false;
             _liquidDryFastActive = false;
             orig(self, drawArea);
             return;
+        }
+
+        if (_liquidSetDrawArea is not null && cachedArea != drawArea)
+        {
+            _liquidSetDrawArea(self, drawArea);
         }
 
         _liquidDryFastActive = true;
@@ -1065,6 +1079,7 @@ internal static partial class EngineFastPathPatch
     private static void ResetLiquidDryState()
     {
         _liquidGetWaveFilters = null;
+        _liquidSetDrawArea = null;
         _liquidScanInitialized = false;
         _liquidViewportHasAny = true;
         _liquidWasActive = true;

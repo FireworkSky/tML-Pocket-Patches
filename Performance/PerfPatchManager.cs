@@ -253,21 +253,22 @@ public static class PerfPatchManager
         }
 
         // SDL_GPU render passes may restart between batches. TileBatch's empty flush
-        // binds the buffers and effect used by the following raw world draw.
-        if (string.Equals(Environment.GetEnvironmentVariable("FNA3D_FORCE_DRIVER"), "Vulkan", StringComparison.OrdinalIgnoreCase))
+        // binds the buffers and effect used by the following raw world draw, so keep
+        // TileBatch.Begin deferral GLES-only while enabling CPU/empty-pass optimizations
+        // and TileBatch-exempt SpriteBatch.PrepRenderState elision on both Vulkan and GLES.
+        bool isVulkan = string.Equals(Environment.GetEnvironmentVariable("FNA3D_FORCE_DRIVER"), "Vulkan", StringComparison.OrdinalIgnoreCase);
+        if (isVulkan)
         {
-            Console.WriteLine("[MobilePerfSuite] Vulkan uses native TileBatch and SpriteBatch state setup.");
+            Console.WriteLine("[MobilePerfSuite] Vulkan keeps native TileBatch.Begin setup while enabling CPU/empty-pass and SpriteBatch PrepRenderState fast paths.");
         }
-        else
+
+        foreach (IDisposable hook in TileDrawBatchPatch.Install(config, deferTileBatchBegin: !isVulkan))
         {
-            foreach (IDisposable hook in TileDrawBatchPatch.Install(config))
-            {
-                RegisterModHook(hook);
-            }
-            foreach (IDisposable hook in SpriteBatchFastPathPatch.Install(config))
-            {
-                RegisterModHook(hook);
-            }
+            RegisterModHook(hook);
+        }
+        foreach (IDisposable hook in SpriteBatchFastPathPatch.Install(config, skipPrepEffectApply: true))
+        {
+            RegisterModHook(hook);
         }
 
         foreach (IDisposable hook in ParallelAndLockPatch.Install(config))

@@ -40,6 +40,7 @@ internal static class AsyncAudioDecodePatch
         public int ReadIdx;
         public int WriteIdx;
         public int Count;
+        public int Generation;
         public volatile bool Active;
         public volatile bool Disposed;
         public volatile bool Failed;
@@ -61,6 +62,7 @@ internal static class AsyncAudioDecodePatch
                 ReadIdx = 0;
                 WriteIdx = 0;
                 Count = 0;
+                Generation++;
             }
         }
     }
@@ -114,7 +116,7 @@ internal static class AsyncAudioDecodePatch
             created.Add(new Hook(PerfPatchManager.Method(typeof(ASoundEffectBasedAudioTrack), "PrepareToPlay"), (TrackVoidHook)OnPrepareToPlay, order));
             created.Add(new Hook(PerfPatchManager.Method(typeof(OGGAudioTrack), nameof(OGGAudioTrack.Reuse)), (OggVoidHook)OnReuse, order));
             created.Add(new Hook(PerfPatchManager.Method(typeof(OGGAudioTrack), nameof(OGGAudioTrack.Dispose)), (OggVoidHook)OnDispose, order));
-            created.Add(new ShutdownDisposable());
+            created.Insert(0, new ShutdownDisposable());
 
             Console.WriteLine("[MobilePerfAudio] Async OGG music prefetch enabled (ring=10x4KB, lowWater=6).");
             return created;
@@ -162,7 +164,23 @@ internal static class AsyncAudioDecodePatch
         }
 
         EnsureWorkerStarted();
-        _wakeEvent?.Set();
+        TrySignalWake(_wakeEvent);
+    }
+
+    private static void TrySignalWake(AutoResetEvent? wake)
+    {
+        if (wake is null)
+        {
+            return;
+        }
+
+        try
+        {
+            wake.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private static void UnregisterActive(TrackDecodeState state)
@@ -211,7 +229,14 @@ internal static class AsyncAudioDecodePatch
                 break;
             }
 
-            wake.WaitOne(250);
+            try
+            {
+                wake.WaitOne(250);
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
             if (_stopping)
             {
                 break;
@@ -258,9 +283,11 @@ internal static class AsyncAudioDecodePatch
         while (!_stopping && state.Active && !state.Disposed && !state.Failed)
         {
             int ringCount;
+            int generation;
             lock (state.RingLock)
             {
                 ringCount = state.Count;
+                generation = state.Generation;
             }
 
             if (ringCount >= RingCapacity)
@@ -287,7 +314,7 @@ internal static class AsyncAudioDecodePatch
 
                     lock (state.RingLock)
                     {
-                        if (!state.Active || state.Disposed || state.Count >= RingCapacity)
+                        if (!state.Active || state.Disposed || state.Count >= RingCapacity || state.Generation != generation)
                         {
                             break;
                         }
@@ -329,6 +356,11 @@ internal static class AsyncAudioDecodePatch
 
         if (!ogg.IsPlaying)
         {
+            if (_trackStates.TryGetValue(ogg, out TrackDecodeState? idleState) && idleState.Active)
+            {
+                UnregisterActive(idleState);
+            }
+
             return;
         }
 
@@ -383,7 +415,7 @@ internal static class AsyncAudioDecodePatch
 
         if (remaining < LowWaterMark)
         {
-            _wakeEvent?.Set();
+            TrySignalWake(_wakeEvent);
         }
 
         if (submitted == 0 && sei.PendingBufferCount == 0)
@@ -404,7 +436,13 @@ internal static class AsyncAudioDecodePatch
         if (self is OGGAudioTrack ogg && _trackStates.TryGetValue(ogg, out TrackDecodeState? state))
         {
             UnregisterActive(state);
-            state.ClearRing();
+            lock (state.DecodeLock)
+            {
+                state.ClearRing();
+                orig(self, options);
+            }
+
+            return;
         }
 
         orig(self, options);
@@ -472,15 +510,20 @@ internal static class AsyncAudioDecodePatch
             wake = _wakeEvent;
         }
 
-        wake?.Set();
+        TrySignalWake(wake);
+        bool joined = true;
         if (thread is not null && thread.IsAlive && !ReferenceEquals(thread, Thread.CurrentThread))
         {
-            thread.Join(500);
+            joined = thread.Join(500);
         }
 
         lock (WorkerLifecycleLock)
         {
-            _wakeEvent?.Dispose();
+            if (joined)
+            {
+                _wakeEvent?.Dispose();
+            }
+
             _wakeEvent = null;
         }
 

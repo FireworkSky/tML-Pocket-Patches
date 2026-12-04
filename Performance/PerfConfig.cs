@@ -69,7 +69,7 @@ public sealed class PerfConfig
         MaxActiveDustBudget = RecommendedDustBudget,
         LightingUpdateBudget = RecommendedLightingCadence,
         TileBatching = true,
-        SpriteBatchFastPath = true,
+        SpriteBatchFastPath = false,
         HotLoopPooling = true,
         SimdLightBlur = true,
         BigLittleParallelTuning = true,

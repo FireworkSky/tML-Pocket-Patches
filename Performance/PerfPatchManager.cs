@@ -83,14 +83,12 @@ public static class PerfPatchManager
 
         PerfConfig config = PerfConfig.LoadOrCreate(configPath, useRecommendedPreset: true);
 
+        var created = new List<IDisposable>();
         try
         {
             var lifecycleOrder = new DetourConfig("app.com.tmlpocket.perf.suite.lifecycle", priority: 950);
-            var created = new List<IDisposable>
-            {
-                new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad, lifecycleOrder),
-                new Hook(Method(typeof(ModLoader), "Unload"), (UnloadHook)OnModLoaderUnload, lifecycleOrder),
-            };
+            created.Add(new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad, lifecycleOrder));
+            created.Add(new Hook(Method(typeof(ModLoader), "Unload"), (UnloadHook)OnModLoaderUnload, lifecycleOrder));
 
             lock (SyncLock)
             {
@@ -99,6 +97,7 @@ public static class PerfPatchManager
                 _suiteEnabled = true;
                 _currentConfig = config;
                 LifecycleHooks.AddRange(created);
+                created.Clear();
             }
 
             SyncGcTuning(config);
@@ -108,6 +107,11 @@ public static class PerfPatchManager
         }
         catch (Exception ex)
         {
+            for (int i = created.Count - 1; i >= 0; i--)
+            {
+                created[i].Dispose();
+            }
+
             Shutdown();
             Console.WriteLine($"[MobilePerfSuite] Initialization failed; rolled back: {ex}");
             return -1;
@@ -252,21 +256,10 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
-        // SDL_GPU render passes may restart between batches. TileBatch's empty flush
-        // binds the buffers and effect used by the following raw world draw, so keep
-        // TileBatch.Begin deferral GLES-only while enabling CPU/empty-pass optimizations
-        // and TileBatch-exempt SpriteBatch.PrepRenderState elision on both Vulkan and GLES.
-        bool isVulkan = string.Equals(Environment.GetEnvironmentVariable("FNA3D_FORCE_DRIVER"), "Vulkan", StringComparison.OrdinalIgnoreCase);
-        if (isVulkan)
-        {
-            Console.WriteLine("[MobilePerfSuite] Vulkan keeps native TileBatch.Begin setup while enabling CPU/empty-pass and SpriteBatch PrepRenderState fast paths.");
-        }
-
-        foreach (IDisposable hook in TileDrawBatchPatch.Install(config, deferTileBatchBegin: !isVulkan))
-        {
-            RegisterModHook(hook);
-        }
-        foreach (IDisposable hook in SpriteBatchFastPathPatch.Install(config, skipPrepEffectApply: true))
+        // Keep native FNA3D TileBatch.Begin and SpriteBatch state setup on both GLES and Vulkan:
+        // managed effect/empty-flush elision can leave stale GPU state across render targets,
+        // device resets, and custom mod shaders, while FNA3D already deduplicates state natively.
+        foreach (IDisposable hook in TileDrawBatchPatch.Install(config))
         {
             RegisterModHook(hook);
         }

@@ -60,14 +60,12 @@ public static class AdpfPatch
         }
 
         bool frameTimingEnabled = !IsDisabledByEnv("TML_PERF_ADPF");
+        var createdHooks = new List<IDisposable>();
         try
         {
-            var createdHooks = new List<IDisposable>
-            {
-                new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad),
-                new Hook(Method(typeof(WorldGen), "worldGenCallback", typeof(object)), (ThreadCallbackHook)OnWorldGenCallback),
-                new Hook(Method(typeof(WorldGen), "playWorldCallBack", typeof(object)), (ThreadCallbackHook)OnPlayWorldCallback),
-            };
+            createdHooks.Add(new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad));
+            createdHooks.Add(new Hook(Method(typeof(WorldGen), "worldGenCallback", typeof(object)), (ThreadCallbackHook)OnWorldGenCallback));
+            createdHooks.Add(new Hook(Method(typeof(WorldGen), "playWorldCallBack", typeof(object)), (ThreadCallbackHook)OnPlayWorldCallback));
 
             if (frameTimingEnabled)
             {
@@ -84,6 +82,7 @@ public static class AdpfPatch
                 _frameWorkStartTimestamp = 0;
                 _loadingDepth = 0;
                 Hooks.AddRange(createdHooks);
+                createdHooks.Clear();
             }
 
             AppContext.SetData(ThermalPressureKey, (Func<int>)(() => (int)CurrentThermalPressure));
@@ -92,6 +91,11 @@ public static class AdpfPatch
         }
         catch (Exception ex)
         {
+            for (int i = createdHooks.Count - 1; i >= 0; i--)
+            {
+                createdHooks[i].Dispose();
+            }
+
             Shutdown();
             Console.WriteLine($"[MobilePerfADPF] Initialization failed; rolled back: {ex}");
             return -1;
@@ -190,10 +194,8 @@ public static class AdpfPatch
         {
             if (main.IsActive)
             {
-                if (_frameWorkStartTimestamp == 0)
-                {
-                    _frameWorkStartTimestamp = Stopwatch.GetTimestamp();
-                }
+                // Always reset at update start so skipped draw frames don't inflate reported work duration.
+                _frameWorkStartTimestamp = Stopwatch.GetTimestamp();
             }
             else
             {

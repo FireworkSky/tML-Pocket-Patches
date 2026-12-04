@@ -69,6 +69,8 @@ public static class ParallelAndLockPatch
     private delegate void ApplyLiquidLightDelegate(TileLightScanner self, Tile tile, ref Vector3 lightColor);
     private delegate void ParticleDrawOrig(ParticleRenderer self, SpriteBatch spriteBatch);
     private delegate void ParticleDrawHook(ParticleDrawOrig orig, ParticleRenderer self, SpriteBatch spriteBatch);
+    private delegate void DoDrawOrig(Main main, GameTime gameTime);
+    private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
 
     private sealed class TileLightExportContext
     {
@@ -102,6 +104,21 @@ public static class ParallelAndLockPatch
     private static ApplyLiquidLightDelegate? _applyLiquidLight;
     private static readonly TileLightExportContext ReusableTileLightContext = new();
     private static readonly ParallelForAction ExportTileLightSliceDelegate = ExportTileLightSlice;
+
+    private static bool _inDrawFrame;
+    private static uint _drawFrameSeq;
+    private static uint _viewportCachedSeq;
+    private static bool _cachedViewportValid;
+    private static float _cachedScreenX;
+    private static float _cachedScreenY;
+    private static int _cachedScreenWidth;
+    private static int _cachedScreenHeight;
+    private static float _cachedZoomX;
+    private static float _cachedZoomY;
+    private static float _cachedVLeft;
+    private static float _cachedVTop;
+    private static float _cachedVWidth;
+    private static float _cachedVHeight;
 
     /// <summary>
     /// Drop-in <see cref="AssetRepository"/> subclass with a lock-free read-through cache
@@ -151,11 +168,12 @@ public static class ParallelAndLockPatch
 
         public override Asset<T> Request<T>(string assetName, AssetRequestMode mode = AssetRequestMode.AsyncLoad)
         {
+            string? cleanName = !string.IsNullOrEmpty(assetName) ? AssetPathHelper.CleanPath(assetName) : null;
             if (_cacheEnabled &&
                 Volatile.Read(ref _reloading) == 0 &&
                 !IsDisposed &&
-                !string.IsNullOrEmpty(assetName) &&
-                _loadedCache.TryGetValue(assetName, out IAsset? cached) &&
+                !string.IsNullOrEmpty(cleanName) &&
+                _loadedCache.TryGetValue(cleanName, out IAsset? cached) &&
                 cached is Asset<T> typed &&
                 typed.State == AssetState.Loaded &&
                 !typed.IsDisposed)
@@ -168,18 +186,18 @@ public static class ParallelAndLockPatch
             if (_cacheEnabled &&
                 Volatile.Read(ref _reloading) == 0 &&
                 !IsDisposed &&
-                !string.IsNullOrEmpty(assetName) &&
+                !string.IsNullOrEmpty(cleanName) &&
                 asset.State == AssetState.Loaded &&
                 !asset.IsDisposed &&
-                (Volatile.Read(ref _cachedCount) < MaxCachedAssetsPerRepo || _loadedCache.ContainsKey(assetName)))
+                (Volatile.Read(ref _cachedCount) < MaxCachedAssetsPerRepo || _loadedCache.ContainsKey(cleanName)))
             {
-                if (_loadedCache.TryAdd(assetName, asset))
+                if (_loadedCache.TryAdd(cleanName, asset))
                 {
                     Interlocked.Increment(ref _cachedCount);
                 }
                 else
                 {
-                    _loadedCache[assetName] = asset;
+                    _loadedCache[cleanName] = asset;
                 }
             }
 
@@ -490,6 +508,11 @@ public static class ParallelAndLockPatch
 
             if (needVisualCull)
             {
+                created.Add(new Hook(
+                    PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime)),
+                    (DoDrawHook)OnMainDoDrawViewportCache,
+                    new DetourConfig("app.com.tmlpocket.perf.parallellock.viewport", priority: 950)));
+
                 GuardedHookResult drawProjResult = IlConflictGuard.TryInstallILHook(
                     "VisualDrawCull.DrawProj",
                     PerfPatchManager.Method(typeof(Main), nameof(Main.DrawProj), typeof(int)),
@@ -547,7 +570,7 @@ public static class ParallelAndLockPatch
                 }
             }
 
-            created.Add(new StateResetDisposable());
+            created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfParallelLock] Active: parallelTune={(needParallel ? "on" : "off")} " +
                 $"(maxWorkers={ComputeTunedWorkerCount(MinItemsPerWorker * MaxBigLittleWorkers, Environment.ProcessorCount, false)}, minItems={MinItemsPerWorker}), " +
@@ -731,19 +754,26 @@ public static class ParallelAndLockPatch
             return false;
         }
 
-        Instruction? lastInstruction = il.Instrs.Count > 0 ? il.Instrs[^1] : null;
-        if (lastInstruction is null || lastInstruction.OpCode != OpCodes.Ret)
+        var cursor = new ILCursor(il);
+        if (!cursor.TryGotoNext(
+                MoveType.After,
+                i => i.MatchCall(typeof(Rectangle), nameof(Rectangle.Intersects)),
+                i => i.MatchBrfalse(out _)))
         {
             return false;
         }
 
-        var cursor = new ILCursor(il);
-        ILLabel returnLabel = cursor.DefineLabel();
-        returnLabel.Target = lastInstruction;
+        ILLabel drawDirectLabel = cursor.DefineLabel();
+        cursor.MarkLabel(drawDirectLabel);
 
+        cursor.Index = 0;
+        cursor.MoveAfterLabels();
+        // Replaces vanilla's per-projectile Camera.ScaledPosition/ScaledSize + Rectangle.Intersects check
+        // with our cached-viewport bounds check, jumping straight to DrawProjDirect on hit.
         cursor.Emit(OpCodes.Ldarg_1);
         cursor.Emit(OpCodes.Call, il.Import(PerfPatchManager.Method(typeof(ParallelAndLockPatch), nameof(ShouldDrawProjectile), typeof(int))));
-        cursor.Emit(OpCodes.Brfalse, returnLabel);
+        cursor.Emit(OpCodes.Brtrue, drawDirectLabel);
+        cursor.Emit(OpCodes.Ret);
         return true;
     }
 
@@ -874,6 +904,63 @@ public static class ParallelAndLockPatch
         return Math.Min(Math.Max(vanillaFluff, 0), OffscreenVisualDrawMargin);
     }
 
+    private static void OnMainDoDrawViewportCache(DoDrawOrig orig, Main main, GameTime gameTime)
+    {
+        _drawFrameSeq++;
+        _inDrawFrame = true;
+        try
+        {
+            orig(main, gameTime);
+        }
+        finally
+        {
+            _inDrawFrame = false;
+        }
+    }
+
+    private static bool TryGetCachedViewport(out float left, out float top, out float width, out float height)
+    {
+        if (_inDrawFrame)
+        {
+            float sx = Main.screenPosition.X;
+            float sy = Main.screenPosition.Y;
+            int sw = Main.screenWidth;
+            int sh = Main.screenHeight;
+            Vector2 zoom = Main.GameViewMatrix is not null ? Main.GameViewMatrix.Zoom : Vector2.One;
+            if (_viewportCachedSeq == _drawFrameSeq &&
+                sx == _cachedScreenX &&
+                sy == _cachedScreenY &&
+                sw == _cachedScreenWidth &&
+                sh == _cachedScreenHeight &&
+                zoom.X == _cachedZoomX &&
+                zoom.Y == _cachedZoomY)
+            {
+                left = _cachedVLeft;
+                top = _cachedVTop;
+                width = _cachedVWidth;
+                height = _cachedVHeight;
+                return _cachedViewportValid;
+            }
+
+            bool valid = ParticleBudgetPatch.TryGetViewport(out left, out top, out width, out height);
+            _cachedScreenX = sx;
+            _cachedScreenY = sy;
+            _cachedScreenWidth = sw;
+            _cachedScreenHeight = sh;
+            _cachedZoomX = zoom.X;
+            _cachedZoomY = zoom.Y;
+            _cachedVLeft = left;
+            _cachedVTop = top;
+            _cachedVWidth = width;
+            _cachedVHeight = height;
+            _cachedViewportValid = valid;
+            _viewportCachedSeq = _drawFrameSeq;
+            return valid;
+        }
+
+        return ParticleBudgetPatch.TryGetViewport(out left, out top, out width, out height);
+    }
+
     internal static bool ShouldDrawProjectile(int index)
     {
         Projectile[]? projectiles = Main.projectile;
@@ -888,7 +975,7 @@ public static class ParallelAndLockPatch
             return false;
         }
 
-        if (!ParticleBudgetPatch.TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+        if (!TryGetCachedViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             return true;
         }
@@ -932,7 +1019,7 @@ public static class ParallelAndLockPatch
             return false;
         }
 
-        if (!ParticleBudgetPatch.TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+        if (!TryGetCachedViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             return true;
         }
@@ -962,7 +1049,7 @@ public static class ParallelAndLockPatch
             return false;
         }
 
-        if (!ParticleBudgetPatch.TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+        if (!TryGetCachedViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             return true;
         }
@@ -984,7 +1071,7 @@ public static class ParallelAndLockPatch
         if ((!ReferenceEquals(self, Main.ParticleSystem_World_BehindPlayers) &&
              !ReferenceEquals(self, Main.ParticleSystem_World_OverPlayers)) ||
             Main.gameMenu ||
-            !ParticleBudgetPatch.TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+            !TryGetCachedViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             orig(self, spriteBatch);
             return;
@@ -1079,6 +1166,10 @@ public static class ParallelAndLockPatch
         _applyWallLight = null;
         _applyTileLight = null;
         _applyLiquidLight = null;
+        _inDrawFrame = false;
+        _drawFrameSeq = 0;
+        _viewportCachedSeq = 0;
+        _cachedViewportValid = false;
         InvalidateAllAssetCaches(keepEnabled: false);
     }
 
@@ -1106,6 +1197,22 @@ public static class ParallelAndLockPatch
                     !detourSource.Contains("HighFPSSupport.", StringComparison.Ordinal))
                 {
                     Console.WriteLine($"[MobilePerfParallelLock] Skipped TileLightScanner.ExportTo fast path (unknown detour '{detourSource}').");
+                    return;
+                }
+            }
+
+            MethodInfo? getTileLight = typeof(TileLightScanner).GetMethod(
+                "GetTileLight",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(int), typeof(int), typeof(Vector3).MakeByRefType() },
+                null);
+            if (getTileLight is not null)
+            {
+                IlInspectionResult getLightInspection = IlConflictGuard.Inspect(getTileLight);
+                if (getLightInspection.HasExternalILHooks || getLightInspection.HasExternalDetours)
+                {
+                    Console.WriteLine("[MobilePerfParallelLock] Skipped TileLightScanner.ExportTo fast path (external GetTileLight hook present).");
                     return;
                 }
             }

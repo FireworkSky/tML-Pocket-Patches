@@ -88,7 +88,7 @@ internal static partial class EngineFastPathPatch
 
         if (created.Count > 0)
         {
-            created.Add(new StateResetDisposable());
+            created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfEngineFast] Active: npcLookupCache={(npcLookup ? "on" : "off")}, " +
                 $"audioIdleTrackSkip={(audioSkip ? "on" : "off")}, " +

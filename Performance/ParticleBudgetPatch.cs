@@ -21,11 +21,16 @@ namespace MobileLauncher.Patches.Performance;
 public static class ParticleBudgetPatch
 {
     internal const float DefaultDustCullMargin = 480f;
+    internal const float LowEndDustCullMargin = 240f;
     internal const float SpecialDustCullMargin = 1080f;
     internal const float GoreSpawnMargin = 480f;
+    internal const float LowEndGoreSpawnMargin = 240f;
     internal const float GoreDrawMargin = 320f;
+    internal const float LowEndGoreDrawMargin = 200f;
     internal const float GoreUpdateMargin = 320f;
+    internal const float LowEndGoreUpdateMargin = 200f;
     internal const float GoreDeactivateMargin = 640f;
+    internal const float LowEndGoreDeactivateMargin = 400f;
     internal const int ThermalWarmDustBudget = 4500;
     internal const int ThermalThrottlingDustBudget = 3000;
 
@@ -43,7 +48,10 @@ public static class ParticleBudgetPatch
     private delegate void GoreUpdateHook(GoreUpdateOrig orig, Gore self);
 
     private static int _configuredDustBudget;
+    private static int _savedVanillaMaxDustToDraw;
+    private static int _lastAppliedDustCap;
     private static bool _thermalAutoStepDown;
+    private static bool _lowEndMargins;
     private static Func<AndroidThermalPressure>? _getThermalPressure;
     private static AndroidThermalPressure _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
 
@@ -64,7 +72,10 @@ public static class ParticleBudgetPatch
         }
 
         _configuredDustBudget = config.MaxActiveDustBudget;
+        _savedVanillaMaxDustToDraw = 0;
+        _lastAppliedDustCap = 0;
         _thermalAutoStepDown = config.ThermalAutoStepDown;
+        _lowEndMargins = false;
         _getThermalPressure = getThermalPressure;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
 
@@ -138,7 +149,7 @@ public static class ParticleBudgetPatch
                 }
             }
 
-            created.Add(new StateResetDisposable());
+            created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfParticle] Active: dustCull={(needDustCull ? "on" : "off")}, " +
                 $"goreCull={(needGoreCull ? "on" : "off")}, dustBudget={config.MaxActiveDustBudget}, " +
@@ -194,7 +205,7 @@ public static class ParticleBudgetPatch
         dustType == 226 ||
         dustType == 278
             ? SpecialDustCullMargin
-            : DefaultDustCullMargin;
+            : (_lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin);
 
     internal static bool TryGetViewport(out float left, out float top, out float width, out float height)
     {
@@ -265,9 +276,20 @@ public static class ParticleBudgetPatch
         {
             AndroidThermalPressure pressure = _getThermalPressure?.Invoke() ?? AndroidThermalPressure.Normal;
             int effective = ComputeEffectiveDustBudget(_configuredDustBudget, _thermalAutoStepDown, pressure);
-            if (effective > 0 && Main.maxDustToDraw > effective)
+            if (effective > 0)
             {
-                Main.maxDustToDraw = effective;
+                if (_savedVanillaMaxDustToDraw <= 0 || Main.maxDustToDraw != _lastAppliedDustCap)
+                {
+                    _savedVanillaMaxDustToDraw = Main.maxDustToDraw;
+                }
+
+                int target = Math.Min(_savedVanillaMaxDustToDraw, effective);
+                if (Main.maxDustToDraw != target)
+                {
+                    Main.maxDustToDraw = target;
+                }
+
+                _lastAppliedDustCap = target;
             }
 
             if (_thermalAutoStepDown && pressure != _lastLoggedThermalPressure)
@@ -357,7 +379,7 @@ public static class ParticleBudgetPatch
             }
 
             if (particle is ABasicParticle basic &&
-                !IsPointWithinPaddedBounds(basic.LocalPosition, vLeft, vTop, vWidth, vHeight, DefaultDustCullMargin))
+                !IsPointWithinPaddedBounds(basic.LocalPosition, vLeft, vTop, vWidth, vHeight, _lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin))
             {
                 continue;
             }
@@ -380,7 +402,7 @@ public static class ParticleBudgetPatch
             !WorldGen.gen &&
             Main.netMode != 2 &&
             TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight) &&
-            !IsPointWithinPaddedBounds(position, vLeft, vTop, vWidth, vHeight, GoreSpawnMargin))
+            !IsPointWithinPaddedBounds(position, vLeft, vTop, vWidth, vHeight, _lowEndMargins ? LowEndGoreSpawnMargin : GoreSpawnMargin))
         {
             return Main.maxGore;
         }
@@ -396,13 +418,15 @@ public static class ParticleBudgetPatch
             Main.netMode != 2 &&
             TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
-            if (!IsPointWithinPaddedBounds(self.position, vLeft, vTop, vWidth, vHeight, GoreDeactivateMargin))
+            float deactivateMargin = _lowEndMargins ? LowEndGoreDeactivateMargin : GoreDeactivateMargin;
+            float updateMargin = _lowEndMargins ? LowEndGoreUpdateMargin : GoreUpdateMargin;
+            if (!IsPointWithinPaddedBounds(self.position, vLeft, vTop, vWidth, vHeight, deactivateMargin))
             {
                 self.active = false;
                 return;
             }
 
-            if (!IsPointWithinPaddedBounds(self.position, vLeft, vTop, vWidth, vHeight, GoreUpdateMargin))
+            if (!IsPointWithinPaddedBounds(self.position, vLeft, vTop, vWidth, vHeight, updateMargin))
             {
                 self.timeLeft -= 2;
                 if (self.timeLeft <= 0)
@@ -486,13 +510,21 @@ public static class ParticleBudgetPatch
             vTop,
             vWidth,
             vHeight,
-            GoreDrawMargin);
+            _lowEndMargins ? LowEndGoreDrawMargin : GoreDrawMargin);
     }
 
     private static void ResetState()
     {
+        if (_savedVanillaMaxDustToDraw > 0 && Main.maxDustToDraw == _lastAppliedDustCap)
+        {
+            Main.maxDustToDraw = _savedVanillaMaxDustToDraw;
+        }
+
         _configuredDustBudget = 0;
+        _savedVanillaMaxDustToDraw = 0;
+        _lastAppliedDustCap = 0;
         _thermalAutoStepDown = false;
+        _lowEndMargins = false;
         _getThermalPressure = null;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
     }

@@ -19,16 +19,23 @@ public sealed class PatchSession : IDisposable
         var session = new PatchSession();
         try
         {
-            Touch.TouchInputPatch.Apply(session.hooks, game);
             Compatibility.ConsoleCompatibility.Install(session.hooks);
+            if (Environment.GetEnvironmentVariable("TML_DEDICATED_SERVER") == "1")
+            {
+                _ = Hosting.DedicatedServer.WatchOwner();
+                return session;
+            }
+            Touch.TouchInputPatch.Apply(session.hooks, game);
             Compatibility.ItemStackFontFallback.Install(session.hooks);
             FrameStatistics.Publish();
             session.InstallRendering(bridge);
             var enabled = (Environment.GetEnvironmentVariable("TML_MOBILE_PATCHES") ?? "")
                 .Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
             // The frame timing lifecycle must wrap hosting's lifecycle during reloads.
-            if (Hosting.Patcher.Initialize(IntPtr.Zero, 0) != 0)
-                bridge.ShowToast("联机托管补丁安装失败，已回退为普通客户端");
+            if (!enabled.Contains("mobile-hosting"))
+                session.hooks.Add(Hosting.DedicatedServer.Install());
+            else if (Hosting.Patcher.Initialize(IntPtr.Zero, 0) != 0)
+                bridge.ShowToast("轻量联机初始化失败，已回退为普通客户端");
             bridge.SetTargetFrameRate(60);
             FrameRate.Patcher.AttachBridge(bridge);
             if (enabled.Contains("mobile-framerate") && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
@@ -41,7 +48,7 @@ public sealed class PatchSession : IDisposable
                 Console.WriteLine("[MobilePatches] Performance patch suite initialization failed; continuing with defaults.");
             if (Performance.AdpfPatch.Initialize(bridge) != 0)
                 Console.WriteLine("[MobilePatches] ADPF bridge patch initialization failed; continuing without ADPF hooks.");
-            Console.WriteLine($"[MobilePatches] Ready; required=touch,fullscreen,console,resources,hosting; optional={string.Join(',', enabled)}; gcTuning={(enableGcTuning ? "on" : "off")}; perfSuite={(enablePerfSuite ? "on" : "off")}.");
+            Console.WriteLine($"[MobilePatches] Ready; required=touch,fullscreen,console,resources; optional={string.Join(',', enabled)}; gcTuning={(enableGcTuning ? "on" : "off")}; perfSuite={(enablePerfSuite ? "on" : "off")}.");
             return session;
         }
         catch

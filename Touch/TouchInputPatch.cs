@@ -36,9 +36,13 @@ internal static class TouchInputPatch
     private static Vector2 _lastPosition;
     private static bool _touchPressed;
     private static bool _touchInputActive;
+    private static bool _menuPressHeld, _menuPressConsumed;
+    private static int _menuPressMode;
+    private static Terraria.UI.UIState? _menuPressState;
+    [DllImport("main", EntryPoint = "tml_pocket_hardware_input_active")]
+    private static extern int HardwareInputActive();
     private static bool _usingHardwareMouse;
     private static bool _hasNativeMouse;
-    private static MouseState _lastNativeMouseState;
     private static long _nextIdleMousePollMs;
     private static int _lastNativeMouseX, _lastNativeMouseY, _lastNativeScrollWheel;
     [ThreadStatic] private static bool _samplingNativeMouse;
@@ -62,6 +66,8 @@ internal static class TouchInputPatch
     private static long _nextAppContextRefreshMs;
     private static bool _cachedShowMouseCursor;
     private static Func<(Vector2 Position, bool Pressed)?>? _cachedTrackpadInput;
+    private static Func<Vector2?>? _cachedMapRightClick;
+    private static bool _mapRightDown;
     private static Func<int?>? _cachedFpsFinger;
     private static Func<int, bool>? _cachedKeyboardFinger;
 
@@ -160,6 +166,7 @@ internal static class TouchInputPatch
         _nextAppContextRefreshMs = now + 250;
         _cachedShowMouseCursor = AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var visible) && visible;
         _cachedTrackpadInput = AppContext.GetData("MobileLauncher.TrackpadInput") as Func<(Vector2 Position, bool Pressed)?>;
+        _cachedMapRightClick = AppContext.GetData("MobileLauncher.MapRightClick") as Func<Vector2?>;
         _cachedFpsFinger = AppContext.GetData("MobileLauncher.FpsFinger") as Func<int?>;
         _cachedKeyboardFinger = AppContext.GetData("MobileLauncher.KeyboardFinger") as Func<int, bool>;
     }
@@ -368,7 +375,15 @@ internal static class TouchInputPatch
             RefreshAppContextCacheIfNeeded();
             var trackpad = _cachedTrackpadInput;
             var pointer = trackpad?.Invoke();
-            MouseState nativeMouse = _lastNativeMouseState;
+            // FNA may have consumed a wheel event even while a finger owns the cursor.
+            MouseState nativeMouse = ReadNativeMouseState();
+            PlayerInput.ScrollWheelValue += nativeMouse.ScrollWheelValue;
+            var mapClick = _cachedMapRightClick?.Invoke();
+            _mapRightDown = mapClick.HasValue;
+            if (mapClick is Vector2 screen) {
+                var scale = PlayerInput.RawMouseScale;
+                pointer = (new Vector2(screen.X / scale.X, screen.Y / scale.Y), false);
+            }
             if (pointer is { } sample)
             {
                 _primaryFingerId = NO_FINGER;
@@ -397,8 +412,6 @@ internal static class TouchInputPatch
                         {
                             _nextIdleMousePollMs = nowMs + 100;
                         }
-                        nativeMouse = ReadNativeMouseState();
-                        _lastNativeMouseState = nativeMouse;
                         hwAnyButton = nativeMouse.LeftButton == ButtonState.Pressed
                             || nativeMouse.RightButton == ButtonState.Pressed
                             || nativeMouse.MiddleButton == ButtonState.Pressed
@@ -482,19 +495,22 @@ internal static class TouchInputPatch
 
     public static void MouseGetStatePostfix(ref MouseState __result)
     {
-        if ((_usingHardwareMouse || PlayerInput.UsingGamepad) && !_touchInputActive)
+        bool blockMenuPress = MenuPressConsumed();
+        if ((_usingHardwareMouse || PlayerInput.UsingGamepad) && !_touchInputActive && !blockMenuPress)
         {
             return;
         }
 
-        // Preserve hardware mouse right/middle/extra buttons and wheel while touch owns primary pointer.
+        // Mirror PlayerInput's primary button even on the touch UP sample. The
+        // Android SDL mouse can still say DOWN while the finger queue says UP.
         __result = new MouseState(
             (int)_lastPosition.X,
             (int)_lastPosition.Y,
             __result.ScrollWheelValue,
-            _touchPressed ? ButtonState.Pressed : __result.LeftButton,
+            blockMenuPress || _mapRightDown ? ButtonState.Released : _touchInputActive
+                ? (_touchPressed ? ButtonState.Pressed : ButtonState.Released) : __result.LeftButton,
             __result.MiddleButton,
-            __result.RightButton,
+            _mapRightDown ? ButtonState.Pressed : __result.RightButton,
             __result.XButton1,
             __result.XButton2
         );
@@ -568,7 +584,7 @@ internal static class TouchInputPatch
         }
 
         position = selected.Position;
-        pressed = selected.State != TouchLocationState.Released;
+        pressed = selected.State is TouchLocationState.Pressed or TouchLocationState.Moved;
         _lastPosition = position;
         _touchPressed = pressed;
 
@@ -580,8 +596,33 @@ internal static class TouchInputPatch
         return true;
     }
 
+    private static bool MenuPressConsumed()
+    {
+        // A held press belongs to the menu that received its DOWN. Widgets may
+        // poll Mouse.GetState again after switching UIState in the same frame.
+        if (!_menuPressHeld || _menuPressConsumed) return _menuPressConsumed;
+        var state = Main.gameMenu && Main.menuMode == 888 ? Main.MenuUI?.CurrentState : null;
+        bool fromHub = _menuPressState is Terraria.GameContent.UI.States.UIWorkshopHub;
+        bool toHub = state is Terraria.GameContent.UI.States.UIWorkshopHub;
+        if ((fromHub || toHub) && (!Main.hasFocus || Main.menuMode != _menuPressMode
+            || !ReferenceEquals(state, _menuPressState)))
+            _menuPressConsumed = true;
+        return _menuPressConsumed;
+    }
+
     private static void ApplyTouchToPlayerInput(Vector2 position, bool pressed, bool relative, MouseState nativeMouse, bool hasPointerInput)
     {
+        bool primaryDown = pressed || (_usingHardwareMouse && nativeMouse.LeftButton == ButtonState.Pressed);
+        if (!pressed) {
+            _menuPressHeld = _menuPressConsumed = false;
+            _menuPressState = null;
+        } else if (!_menuPressHeld && Main.gameMenu && HardwareInputActive() == 0) {
+            // SDL mouse mirroring can also supply a physical mouse sample.
+            _menuPressHeld = true;
+            _menuPressMode = Main.menuMode;
+            _menuPressState = Main.menuMode == 888 ? Main.MenuUI?.CurrentState : null;
+        }
+        bool blockMenuPress = MenuPressConsumed();
         if (!hasPointerInput && PlayerInput.UsingGamepad)
         {
             // Keep Terraria's gamepad UI navigation cursor and input mode intact while touch and hardware mouse are idle.
@@ -594,15 +635,14 @@ internal static class TouchInputPatch
         var scaledX = (int)scaledPosition.X;
         var scaledY = (int)scaledPosition.Y;
         var oldMouse = PlayerInput.MouseInfo;
-        var leftButton = pressed || (_usingHardwareMouse && nativeMouse.LeftButton == ButtonState.Pressed)
-            ? ButtonState.Pressed : ButtonState.Released;
+        var leftButton = primaryDown && !blockMenuPress ? ButtonState.Pressed : ButtonState.Released;
         var mouseState = new MouseState(
             scaledX,
             scaledY,
             nativeMouse.ScrollWheelValue,
             leftButton,
             nativeMouse.MiddleButton,
-            nativeMouse.RightButton,
+            _mapRightDown ? ButtonState.Pressed : nativeMouse.RightButton,
             nativeMouse.XButton1,
             nativeMouse.XButton2
         );
@@ -666,6 +706,9 @@ internal static class TouchInputPatch
     {
         _primaryFingerId = NO_FINGER;
         _lastPosition = default;
+        _mapRightDown = false;
+        _menuPressHeld = _menuPressConsumed = false;
+        _menuPressState = null;
         _touchPressed = false;
         _touchInputActive = false;
         _usingHardwareMouse = false;

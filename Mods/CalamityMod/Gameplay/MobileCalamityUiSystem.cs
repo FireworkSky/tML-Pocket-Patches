@@ -148,6 +148,8 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 			RegisterOmnidirectionalDash(calamity.Code);
 		}
 		RegisterCharger(calamity);
+		RegisterSummonLayout(calamity);
+		RegisterEnchantLayout(calamity);
 		RegisterDifficultyLayout(calamity.Code);
 		configType = calamity.Code.GetType("CalamityMod.CalamityClientConfig");
 		config = configType?.GetProperty("Instance", Flags)?.GetValue(null) ?? configType?.GetField("Instance", Flags)?.GetValue(null);
@@ -311,6 +313,17 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 			CenterX = center.X / PlayerInput.RealScreenWidth, CenterY = center.Y / PlayerInput.RealScreenHeight, Scale = scale
 		});
 	}
+	internal static bool HitsInteractivePanel(Vector2 point) => HitsSummonPanel(point) || HitsEnchantPanel(point);
+
+	private static Func<Rectangle> RegisterPanelLayout(string id, string nameKey, Func<Rectangle> defaultBounds, Action<SpriteBatch, Rectangle> preview)
+	{
+		Rectangle Bounds() => MobileCalamityLayout.PanelBounds(defaultBounds(), PlayerInput.RealScreenWidth,
+			PlayerInput.RealScreenHeight, ExternalUiLayoutRegistry.Layout(id));
+		if (ExternalUiLayoutRegistry.RegisterProfile(id, nameKey, () => MobileMenuSystem.EditingMod("CalamityMod"), Bounds, () => { }, canScale: true))
+			ExternalUiLayoutRegistry.Find(id).DrawPreview = preview;
+		return Bounds;
+	}
+
 	private static void RegisterLayoutAdapters()
 	{
 		foreach (Meter meter in meters) {
@@ -379,7 +392,7 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 			Reset();
 		}
 		foreach (var contact in contacts) {
-			if (contact.Id < 0 || contact.State != TouchLocationState.Pressed || MobileInventorySystem.BlocksControl(contact.Position)) continue;
+			if (contact.Id < 0 || MobileJoystickInput.ButtonOwnsContact(contact.Id) || contact.State != TouchLocationState.Pressed || MobileInventorySystem.BlocksControl(contact.Position)) continue;
 			foreach (Meter meter in meters) {
 				if (!meter.Visible()) continue;
 				Rectangle bounds = Bounds(meter);
@@ -414,7 +427,7 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		drawStealth = null;
 		stealthAlpha = null;
 		charger = factory = null; machineClick = null; cellTexture = weaponTexture = null;
-		computerApi = null; powerCellType = 0; consumedComputerClick = false;
+		computerApi = null; enchantPanelHit = null; powerCellType = 0; consumedComputerClick = false;
 		config = null; configType = null; save = null; contactThisFrame = -1; layoutEditing = false;
 		calamityPlayerType = calamityGlobalItemType = null; calamityPlayerIndex = -1;
 		getMeterPosLock = getConfigStealthMeter = getConfigChargeMeter = getConfigFlightBar = null; setMeterPosLock = null;

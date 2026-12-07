@@ -74,7 +74,7 @@ public sealed class MobileCalamityMechInput : MobileSystem
 
 		for (int index = 0; index < contacts.Count; index++) {
 			MobileTouchContact touch = contacts[index];
-			if (touch.Id < 0 || touch.State != TouchLocationState.Pressed) continue;
+			if (touch.Id < 0 || MobileJoystickInput.ButtonOwnsContact(touch.Id) || touch.State != TouchLocationState.Pressed) continue;
 			Vector2 world = MobileWorldInteraction.ToWorld(touch.Position);
 			foreach (Projectile panel in Main.ActiveProjectiles) {
 				if (!IsLocalPanel(panel)) continue;

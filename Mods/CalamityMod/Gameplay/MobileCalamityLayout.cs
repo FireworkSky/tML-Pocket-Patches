@@ -7,6 +7,17 @@ internal static class MobileCalamityLayout
 {
 	internal const int DifficultyFrameSize = 74;
 
+	internal static Rectangle PanelBounds(Rectangle native, int width, int height, MobileInterfaceRegionLayout entry)
+	{
+		if (native.Width <= 0 || native.Height <= 0 || width <= 0 || height <= 0) return Rectangle.Empty;
+		float scale = Math.Min(entry?.Scale ?? 1f, Math.Min(width / (float)native.Width, height / (float)native.Height));
+		int w = Math.Clamp((int)MathF.Round(native.Width * scale), 1, width);
+		int h = Math.Clamp((int)MathF.Round(native.Height * scale), 1, height);
+		int x = entry == null ? native.X : (int)MathF.Round(entry.CenterX * width) - w / 2;
+		int y = entry == null ? native.Y : (int)MathF.Round(entry.CenterY * height) - h / 2;
+		return new Rectangle(Math.Clamp(x, 0, width - w), Math.Clamp(y, 0, height - h), w, h);
+	}
+
 	internal static Rectangle DifficultyBounds(int width, int height, float uiScale, MobileInterfaceRegionLayout position)
 	{
 		if (width <= 0 || height <= 0) return Rectangle.Empty;

@@ -2,19 +2,29 @@ using System;
 using System.Reflection;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using Mono.Cecil;
+using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using ReLogic.Content;
 using Terraria;
 using Terraria.DataStructures;
+using Terraria.GameInput;
 using Terraria.ModLoader;
 
 namespace MobileJoystick;
 
 public sealed partial class MobileCalamityUiSystem
 {
-	private sealed record CodebreakerApi(PropertyInfo ViewedId, PropertyInfo Center, PropertyInfo Scale, PropertyInfo InDialog,
+	private sealed record CodebreakerApi(Func<int> ViewedId, PropertyInfo Center, PropertyInfo Scale, Func<bool> InDialog,
 		FieldInfo Count, FieldInfo Bloody, FieldInfo Countdown, FieldInfo HeldSchematic, MethodInfo CellClick, MethodInfo SchematicClick,
-		int VeinType, Asset<Texture2D> Background, Asset<Texture2D> Slot, Asset<Texture2D> SchematicSlot);
+		int VeinType, Asset<Texture2D> Background, Asset<Texture2D> Slot, Asset<Texture2D> SchematicSlot)
+	{
+		internal Func<Rectangle> Bounds;
+		internal Rectangle DrawBounds;
+		internal float DrawScale;
+		internal Asset<Texture2D> DialogBackground;
+		internal Func<float> DialogProgress;
+	}
 	private static CodebreakerApi computerApi;
 	private static bool consumedComputerClick;
 
@@ -42,9 +52,99 @@ public sealed partial class MobileCalamityUiSystem
 			|| !ModContent.RequestIfExists<Texture2D>("CalamityMod/UI/DraedonsArsenal/PowerCellSlot_Empty", out var slot)
 			|| !calamity.TryFind<ModItem>("BloodyVein", out var vein)) return;
 		ModContent.RequestIfExists<Texture2D>("CalamityMod/UI/DraedonSummoning/EncryptedSchematicSlotBackground", out var schematicSlot);
-		computerApi = new(viewedId, center, scale, inDialog, count, bloody, countdown, heldSchematic, cellClick, schematicClick,
+		computerApi = new(viewedId.GetMethod.CreateDelegate<Func<int>>(), center, scale, inDialog.GetMethod.CreateDelegate<Func<bool>>(),
+			count, bloody, countdown, heldSchematic, cellClick, schematicClick,
 			vein.Type, background, slot, schematicSlot);
 		hooks.Add(new Hook(draw, (Action<Action<SpriteBatch>, SpriteBatch>)DrawCodebreaker));
+	}
+
+	private void RegisterSummonLayout(Mod calamity)
+	{
+		var api = computerApi;
+		if (api == null) return;
+		const string art = "CalamityMod/UI/DraedonSummoning/";
+		ModContent.RequestIfExists<Texture2D>(art + "ContactIcon", out var summon);
+		ModContent.RequestIfExists<Texture2D>(art + "DecryptCancelIcon", out var exit);
+		ModContent.RequestIfExists<Texture2D>(art + "CommunicateIcon", out var talk);
+		ModContent.RequestIfExists<Texture2D>(art + "DraedonContactPanel", out api.DialogBackground);
+		Type ui = api.Center.DeclaringType;
+		api.DialogProgress = ui.GetProperty("CommunicationPanelScale", Flags)?.GetMethod?.CreateDelegate<Func<float>>();
+
+		Rectangle Defaults() => Utils.CenteredRectangle(new Vector2(500f, PlayerInput.RealScreenHeight * .5f + 115f),
+			api.Background.Value.Size() * NativeCodebreakerScale());
+		void Preview(SpriteBatch batch, Rectangle bounds) {
+			Texture2D background = api.Background.Value;
+			float scale = bounds.Width / (float)background.Width;
+			Vector2 topLeft = bounds.Center.ToVector2() - background.Size() * (.5f * scale);
+			batch.Draw(background, bounds, Color.White);
+			void Icon(Asset<Texture2D> asset, float x, float y) {
+				if (asset?.Value is Texture2D texture)
+					batch.Draw(texture, topLeft + new Vector2(x, y) * scale, null, Color.White, 0f,
+						texture.Size() * .5f, scale, SpriteEffects.None, 0f);
+			}
+			Icon(api.Slot, 60f, 60f);
+			Icon(api.SchematicSlot, 60f, 130f);
+			float row = background.Height - 48f;
+			Icon(summon, 58f, row);
+			Icon(exit, 144f, row);
+			Icon(talk, 230f, row);
+		}
+		api.Bounds = RegisterPanelLayout("CalamityMod.Summon", "CalamitySummon", Defaults, Preview);
+		// Patch the native reads at their call sites so an inlined getter cannot leave
+		// a button behind. The communication monitor uses its own screen coordinates.
+		foreach (string name in new[] { "Draw", "DisplayCostText", "HandleDecryptionStuff", "DisplayNotStrongEnoughErrorText",
+			"DrawDecryptCancelConfirmationText", "HandleDraedonSummonButton", "HandleDraedonTalkButton", "DrawExitButton",
+			"DrawCostVerificationButton", "DisplayDecryptCancelButton" }) {
+			if (ui.GetMethod(name, Flags) is not { IsStatic: true } method) continue;
+			hooks.Add(new ILHook(method, il => {
+				var cursor = new ILCursor(il);
+				while (cursor.TryGotoNext(MoveType.After, i => i.Operand is MethodReference getter && getter.DeclaringType.FullName == ui.FullName
+					&& getter.Name is "get_BackgroundCenter" or "get_GeneralScale")) {
+					if (((MethodReference)cursor.Prev.Operand).Name == "get_BackgroundCenter")
+						cursor.EmitDelegate<Func<Vector2, Vector2>>(native => api.DrawBounds.IsEmpty ? native : api.DrawBounds.Center.ToVector2());
+					else cursor.EmitDelegate<Func<float, float>>(native => api.DrawBounds.IsEmpty ? native : api.DrawScale);
+				}
+				// Five button methods form their click rectangle from the icon size and
+				// hover padding alone. Include the pixel scale applied to their artwork.
+				if (name is "HandleDraedonSummonButton" or "HandleDraedonTalkButton" or "DrawExitButton" or "DrawCostVerificationButton" or "DisplayDecryptCancelButton") {
+					cursor.Index = 0;
+					if (cursor.TryGotoNext(i => i.MatchCall(typeof(Utils), nameof(Utils.CenteredRectangle))))
+						cursor.EmitDelegate<Func<Vector2, Vector2>>(size => api.DrawBounds.IsEmpty ? size : size * api.DrawScale);
+				}
+			}));
+		}
+	}
+
+	// CodebreakerUI is an unscaled layer. Use physical screen dimensions even in the
+	// mobile inventory's UI-scale input pass, which temporarily changes Main.screenWidth.
+	private static float NativeCodebreakerScale() => MathHelper.Lerp(1f, .7f,
+		Utils.GetLerpValue(1325f, 750f, PlayerInput.RealScreenWidth, true)) * Main.UIScale;
+
+	private static bool TryGetOpenCodebreaker(out TileEntity entity)
+	{
+		entity = null;
+		var api = computerApi;
+		if (api == null || !Main.playerInventory || !Main.hasFocus || Main.gameMenu || Main.hideUI || Main.ingameOptionsWindow
+			|| Main.mapFullscreen || Main.LocalPlayer.channel || Main.LocalPlayer.dead || MobileMenuSystem.DrawingEditorScene) return false;
+		int id = api.ViewedId();
+		return id >= 0 && TileEntity.ByID.TryGetValue(id, out entity) && api.Count.DeclaringType.IsInstanceOfType(entity)
+			&& Main.LocalPlayer.WithinRange(entity.Position.ToWorldCoordinates(40f, 64f), 270f);
+	}
+
+	internal static bool HitsSummonPanel(Vector2 point)
+	{
+		var api = computerApi;
+		if (MobileJoystickConfig.Instance?.EnableMobileControls != true || api?.Bounds == null || !TryGetOpenCodebreaker(out _)) return false;
+		if (!api.InDialog()) return api.Bounds().Contains(point.ToPoint());
+		// Communication replaces the decrypter with its own centered monitor. Its top
+		// stays fixed while its width and height unfold in two stages.
+		if (api.DialogBackground?.Value is not Texture2D monitor) return false;
+		float progress = api.DialogProgress?.Invoke() ?? 1f;
+		if (progress == 0f) progress = 1f; // DisplayCommunicationPanel sets this on entry.
+		Vector2 full = monitor.Size() * (NativeCodebreakerScale() * 1.4f);
+		Vector2 size = full * new Vector2(Utils.Remap(progress, 0f, .5f, .085f, 1f), Utils.Remap(progress, .5f, 1f, .085f, 1f));
+		Vector2 center = new(PlayerInput.RealScreenWidth * .5f, (PlayerInput.RealScreenHeight + size.Y - full.Y) * .5f);
+		return Utils.CenteredRectangle(center, size).Contains(point.ToPoint());
 	}
 
 	private static bool TryGetCodebreakerSlot(Vector2 pointer, out TileEntity entity, out bool schematic)
@@ -52,16 +152,12 @@ public sealed partial class MobileCalamityUiSystem
 		entity = null;
 		schematic = false;
 		var api = computerApi;
-		if (api == null || !MobileInventorySystem.Active || !Main.hasFocus || Main.mapFullscreen || Main.LocalPlayer.channel || Main.LocalPlayer.dead
-			|| MobileExternalUiSystem.BlocksInventory(pointer)) return false;
-		int id = (int)api.ViewedId.GetValue(null);
-		if (id < 0 || !TileEntity.ByID.TryGetValue(id, out entity) || !api.Count.DeclaringType.IsInstanceOfType(entity)
-			|| (bool)api.InDialog.GetValue(null)) return false;
-		Vector2 worldCenter = new(entity.Position.X * 16 + 40, entity.Position.Y * 16 + 64);
-		if (Vector2.DistanceSquared(Main.LocalPlayer.Center, worldCenter) > 270f * 270f) return false;
-		// CodebreakerUI draws on a None-scale layer and includes UIScale in GeneralScale.
-		float scale = (float)api.Scale.GetValue(null);
-		Vector2 center = (Vector2)api.Center.GetValue(null) + (new Vector2(60f) - api.Background.Value.Size() * .5f) * scale;
+		if (!MobileInventorySystem.Active || !TryGetOpenCodebreaker(out entity) || api.InDialog()
+			|| MobileExternalUiSystem.BlocksMachineSlot(pointer)) return false;
+		Rectangle bounds = api.Bounds?.Invoke() ?? Rectangle.Empty;
+		float scale = bounds.IsEmpty ? (float)api.Scale.GetValue(null) : bounds.Width / (float)api.Background.Value.Width;
+		Vector2 center = bounds.IsEmpty ? (Vector2)api.Center.GetValue(null) : bounds.Center.ToVector2();
+		center += (new Vector2(60f) - api.Background.Value.Size() * .5f) * scale;
 		if (Utils.CenteredRectangle(center, api.Slot.Value.Size() * scale).Contains(pointer.ToPoint())) return true;
 		if (api.SchematicClick?.IsStatic != true || api.SchematicClick.ReturnType != typeof(void) || api.HeldSchematic?.FieldType != typeof(int)
 			|| api.SchematicSlot == null) return false;
@@ -132,9 +228,23 @@ public sealed partial class MobileCalamityUiSystem
 	{
 		bool consumed = consumedComputerClick;
 		consumedComputerClick = false;
-		if (!consumed && !MobileInventorySystem.HasItemGesture) { orig(batch); return; }
+		var api = computerApi;
+		bool mobileLayout = api?.Bounds != null && MobileJoystickConfig.Instance?.EnableMobileControls == true;
+		if (mobileLayout) {
+			MobileSpriteLayerLayout.PreferElementAdapter();
+			if (MobileMenuSystem.DrawingEditorScene) return;
+		}
 		bool left = Main.mouseLeft;
-		try { Main.mouseLeft = false; orig(batch); }
-		finally { Main.mouseLeft = left; }
+		try {
+			if (mobileLayout && Main.playerInventory && api.ViewedId() >= 0 && !api.InDialog()) {
+				api.DrawBounds = api.Bounds();
+				api.DrawScale = api.DrawBounds.Width / (float)api.Background.Value.Width;
+			}
+			if (consumed || MobileInventorySystem.HasItemGesture) Main.mouseLeft = false;
+			orig(batch);
+		} finally {
+			if (api != null) api.DrawBounds = Rectangle.Empty;
+			Main.mouseLeft = left;
+		}
 	}
 }

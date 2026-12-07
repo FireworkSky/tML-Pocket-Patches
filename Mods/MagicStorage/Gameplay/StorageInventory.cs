@@ -681,7 +681,7 @@ public partial class MobileInventorySystem
 			}
 		} else if (magicDragFinger < 0 && touchId < 0) {
 			foreach (var touch in touches) {
-				if (touch.State != TouchLocationState.Pressed) continue;
+				if (touch.State != TouchLocationState.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
 				Vector2 pos = MobileJoystickInput.ScaleTouchPosition(touch.Position);
 				if (!MobileExternalUiSystem.TryFindMagicStorageScrollbar(pos, out UIElement bar, out float scale)) continue;
 				if (!MobileExternalUiSystem.TryReadMagicScrollbarMetrics(bar, out _, out float viewSize, out float maxViewSize, out bool vertical, out Rectangle handleRect)) continue;
@@ -750,7 +750,7 @@ public partial class MobileInventorySystem
 		} else if (!magicDragPendingDrop && touchId < 0 && Main.mouseItem.IsAir
 			&& Main.LocalPlayer.itemAnimation == 0 && Main.LocalPlayer.itemTime == 0) {
 			foreach (var touch in touches) {
-				if (touch.State != TouchLocationState.Pressed) continue;
+				if (touch.State != TouchLocationState.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
 				Vector2 pos = MobileJoystickInput.ScaleTouchPosition(touch.Position);
 				if (!MobileExternalUiSystem.TryGetMagicStorageDragSlot(pos, out UIElement slot, out Item stored, out float scale)) continue;
 				magicDragFinger = touch.Id;

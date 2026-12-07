@@ -10,7 +10,12 @@ namespace MobileJoystick;
 
 public sealed partial class MobileCalamityUiSystem
 {
-	private const string DashKey = "CalamityMod/DashDoubleTapOverride";
+	internal const string DashKey = "CalamityMod/DashDoubleTapOverride";
+
+	// Checked only on a touch press. Calamity routes both its own dash and vanilla dash equipment
+	// through its keybind. With neither equipped, leave other mods' input paths available.
+	internal static bool OwnsTouchDash(Player player) => player.dashType > 0
+		|| MobileDashInput.HasEquippedDash(CalamityPlayer, "HasCustomDash");
 
 	// Insert the touch edge at Calamity's manual-dash decision. The original method
 	// then selects the horizontal direction, resets its timer and starts the shield dash.

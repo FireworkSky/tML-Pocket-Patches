@@ -1,0 +1,11 @@
+[
+  {
+    "id": "touch-herosmod",
+    "scope": "mod",
+    "name": "HEROsMod",
+    "description": "工具栏与搜索框",
+    "version": "1",
+    "targetMod": "HEROsMod",
+    "required": true
+  }
+]

@@ -1,0 +1,22 @@
+[
+  {
+    "id": "touch-calamitymod",
+    "scope": "mod",
+    "name": "CalamityMod",
+    "description": "仪表、冲刺和机器槽位触控",
+    "version": "1",
+    "targetMod": "CalamityMod",
+    "required": true
+  },
+  {
+    "id": "calamity-mech-input",
+    "scope": "mod",
+    "version": "1",
+    "description": "拖动机甲面板并处理交互键。",
+    "targetMod": "CalamityMod",
+    "name": "机甲面板触控",
+    "required": false,
+    "defaultEnabled": true,
+    "gameplaySystem": "MobileJoystick.MobileCalamityMechInput"
+  }
+]

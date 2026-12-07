@@ -1,0 +1,11 @@
+[
+  {
+    "id": "touch-fargowiltassouls",
+    "scope": "mod",
+    "name": "FargowiltasSouls",
+    "description": "饰品栏与技能布局",
+    "version": "1",
+    "targetMod": "FargowiltasSouls",
+    "required": true
+  }
+]

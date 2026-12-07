@@ -1,0 +1,11 @@
+[
+  {
+    "id": "touch-cheatsheet",
+    "scope": "mod",
+    "name": "CheatSheet",
+    "description": "工具面板适配",
+    "version": "1",
+    "targetMod": "CheatSheet",
+    "required": true
+  }
+]

@@ -1,0 +1,11 @@
+[
+  {
+    "id": "touch-bosschecklist",
+    "scope": "mod",
+    "name": "BossChecklist",
+    "description": "首领日志布局",
+    "version": "1",
+    "targetMod": "BossChecklist",
+    "required": true
+  }
+]

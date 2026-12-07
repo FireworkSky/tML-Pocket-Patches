@@ -1,0 +1,11 @@
+[
+  {
+    "id": "touch-silkyuiframework",
+    "scope": "mod",
+    "name": "SilkyUIFramework",
+    "description": "面板布局与触摸",
+    "version": "1",
+    "targetMod": "SilkyUIFramework",
+    "required": true
+  }
+]

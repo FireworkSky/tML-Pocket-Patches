@@ -1,0 +1,11 @@
+[
+  {
+    "id": "touch-improvegame",
+    "scope": "mod",
+    "name": "ImproveGame",
+    "description": "背包、快捷键和面板布局",
+    "version": "1",
+    "targetMod": "ImproveGame",
+    "required": true
+  }
+]

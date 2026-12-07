@@ -1,0 +1,11 @@
+[
+  {
+    "id": "touch-bosscursor",
+    "scope": "mod",
+    "name": "BossCursor",
+    "description": "光标覆盖层触摸穿透",
+    "version": "1",
+    "targetMod": "BossCursor",
+    "required": true
+  }
+]

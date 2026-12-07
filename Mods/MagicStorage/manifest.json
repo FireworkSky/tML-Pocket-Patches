@@ -1,0 +1,11 @@
+[
+  {
+    "id": "touch-magicstorage",
+    "scope": "mod",
+    "name": "MagicStorage",
+    "description": "储存界面、搜索框和物品拖放",
+    "version": "1",
+    "targetMod": "MagicStorage",
+    "required": true
+  }
+]

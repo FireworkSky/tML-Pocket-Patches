@@ -1,9 +1,13 @@
+using System.Diagnostics;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Xna.Framework.Graphics;
 using MobileLauncher.Bootstrap.Compatibility;
 using MobileLauncher.Bootstrap.Platform;
 using MobileLauncher.Patches.Rendering;
 using MonoMod.RuntimeDetour;
+using Terraria.ModLoader;
 
 namespace MobileLauncher.Patches;
 
@@ -11,6 +15,8 @@ namespace MobileLauncher.Patches;
 public sealed class PatchSession : IDisposable
 {
     private delegate void PresentHook(Action<GraphicsDevice> original, GraphicsDevice device);
+    private delegate Task JitModsAsyncOrig(CancellationToken token);
+    private delegate Task JitModsAsyncHook(JitModsAsyncOrig orig, CancellationToken token);
 
     private readonly List<IDisposable> hooks = new();
 
@@ -23,15 +29,23 @@ public sealed class PatchSession : IDisposable
             Compatibility.ConsoleCompatibility.Install(session.hooks);
             Compatibility.ItemStackFontFallback.Install(session.hooks);
             FrameStatistics.Publish();
+            FrameStatistics.InstallPhaseHooks(session.hooks);
             session.InstallRendering(bridge);
             var enabled = (Environment.GetEnvironmentVariable("TML_MOBILE_PATCHES") ?? "")
                 .Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
             // The frame timing lifecycle must wrap hosting's lifecycle during reloads.
             if (Hosting.Patcher.Initialize(IntPtr.Zero, 0) != 0)
                 bridge.ShowToast("联机托管补丁安装失败，已回退为普通客户端");
+            int frameRateCap = Environment.GetEnvironmentVariable("TML_GAME_FRAME_RATE_CAP") switch
+            {
+                "0" => 0,
+                "120" => 120,
+                null when enabled.Contains("mobile-framerate") => 120,
+                _ => 60,
+            };
             bridge.SetTargetFrameRate(60);
-            FrameRate.Patcher.AttachBridge(bridge);
-            if (enabled.Contains("mobile-framerate") && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
+            FrameRate.Patcher.AttachBridge(bridge, frameRateCap);
+            if (frameRateCap != 60 && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
                 bridge.ShowToast("高帧率补丁安装失败，已回退为原生帧率");
             bool enableGcTuning = enabled.Contains("mobile-perf-gc") || IsTruthyEnv("TML_PERF_GC_TUNING");
             if (enableGcTuning && Performance.GcTuningPatch.Initialize() != 0)
@@ -41,7 +55,10 @@ public sealed class PatchSession : IDisposable
                 Console.WriteLine("[MobilePatches] Performance patch suite initialization failed; continuing with defaults.");
             if (Performance.AdpfPatch.Initialize(bridge) != 0)
                 Console.WriteLine("[MobilePatches] ADPF bridge patch initialization failed; continuing without ADPF hooks.");
-            Console.WriteLine($"[MobilePatches] Ready; required=touch,fullscreen,console,resources,hosting; optional={string.Join(',', enabled)}; gcTuning={(enableGcTuning ? "on" : "off")}; perfSuite={(enablePerfSuite ? "on" : "off")}.");
+            bool fastModLoad = IsTruthyEnv("TML_FAST_MOD_LOAD");
+            if (fastModLoad)
+                session.InstallFastModLoad();
+            Console.WriteLine($"[MobilePatches] Ready; required=touch,fullscreen,console,resources,hosting; optional={string.Join(',', enabled)}; gcTuning={(enableGcTuning ? "on" : "off")}; perfSuite={(enablePerfSuite ? "on" : "off")}; fastModLoad={(fastModLoad ? "on" : "off")}.");
             return session;
         }
         catch
@@ -71,17 +88,43 @@ public sealed class PatchSession : IDisposable
         hooks.Add(new Hook(present, (PresentHook)((original, device) =>
         {
             Performance.AdpfPatch.OnBeforePresent(bridge);
+            long presentStart = Stopwatch.GetTimestamp();
             if (FullscreenPresentPatch.PresentPrefix(device, bridge, out bool presented))
             {
                 original(device);
                 presented = true;
             }
+            long presentElapsed = Stopwatch.GetTimestamp() - presentStart;
             if (presented)
             {
-                FrameStatistics.AfterPresent(reportFrameRate);
+                FrameRate.Patcher.PaceStockFrames(bridge);
+                FrameStatistics.AfterPresent(reportFrameRate, presentElapsed);
                 firstFrame.AfterPresent(() => null);
             }
         })));
+    }
+
+    private void InstallFastModLoad()
+    {
+        try
+        {
+            const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+            MethodInfo? jitModsAsync = typeof(ModContent).GetMethod("JITModsAsync", flags, null, new[] { typeof(CancellationToken) }, null);
+            if (jitModsAsync == null)
+            {
+                Console.WriteLine("[MobileFastLoad] ModContent.JITModsAsync not found; using stock mod loading.");
+                return;
+            }
+            hooks.Add(new Hook(jitModsAsync, (JitModsAsyncHook)((orig, token) =>
+            {
+                Console.WriteLine($"[MobileFastLoad] Skipping eager JITModsAsync ({ModLoader.Mods.Length} mod(s)); CoreCLR will JIT methods on demand.");
+                return Task.CompletedTask;
+            })));
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobileFastLoad] Hook installation failed; using stock mod loading: {ex.Message}");
+        }
     }
 
     public void Dispose()

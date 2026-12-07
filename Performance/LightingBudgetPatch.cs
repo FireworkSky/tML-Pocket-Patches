@@ -6,6 +6,7 @@ using MobileLauncher.Bootstrap.Platform;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.Graphics.Light;
+using Terraria.ModLoader;
 
 namespace MobileLauncher.Patches.Performance;
 
@@ -40,14 +41,24 @@ public static class LightingBudgetPatch
         ArgumentNullException.ThrowIfNull(getThermalPressure);
 
         var created = new List<IDisposable>();
-        if (config.LightingUpdateBudget <= 0 && !config.ThermalAutoStepDown)
+        // Light thermal mode preserves lighting cadence and only softens dust budget.
+        bool thermalLightingStep = string.Equals(config.EffectiveThermalStepDownMode, PerfConfig.ThermalModeOn, StringComparison.Ordinal);
+        // Budget <= 1 means every-frame lighting: skip hooking DoLightTiles entirely unless thermal step-down can raise it.
+        if (config.LightingUpdateBudget <= 1 && !thermalLightingStep)
         {
             ResetState();
             return created;
         }
 
+        if (DetectHighFpsSupportMod())
+        {
+            ResetState();
+            Console.WriteLine("[MobilePerfLighting] HighFPSSupport detected; skipping DoLightTiles throttle hook.");
+            return created;
+        }
+
         _configuredLightingBudget = config.LightingUpdateBudget;
-        _thermalAutoStepDown = config.ThermalAutoStepDown;
+        _thermalAutoStepDown = thermalLightingStep;
         _getThermalPressure = getThermalPressure;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
         _simTickCounter = 0;
@@ -73,7 +84,7 @@ public static class LightingBudgetPatch
 
             Console.WriteLine(
                 $"[MobilePerfLighting] Active: lightingBudget={config.LightingUpdateBudget}, " +
-                $"thermalStep={(config.ThermalAutoStepDown ? "on" : "off")}.");
+                $"thermalStep={config.EffectiveThermalStepDownMode}.");
             return created;
         }
         catch
@@ -238,6 +249,18 @@ public static class LightingBudgetPatch
         _hasLastLightState = false;
         _lastLightScreenPos = Vector2.Zero;
         _lastLightMode = default;
+    }
+
+    private static bool DetectHighFpsSupportMod()
+    {
+        try
+        {
+            return ModLoader.HasMod("HighFPSSupport");
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private sealed class StateResetDisposable : IDisposable

@@ -1,3 +1,4 @@
+using MobileLauncher.Patches;
 using System;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -514,7 +515,7 @@ public sealed partial class MobileExternalUiSystem
 	private static void LoadMagicStorageDragRendering()
 	{
 		if (!ModLoader.TryGetMod("MagicStorage", out var mod)) return;
-		InterfaceDrawn += ObserveMagicSearch;
+		if (BuiltinPatchSettings.Flag("touch-magicstorage", "searchKeyboard")) InterfaceDrawn += ObserveMagicSearch;
 		InterfacesCleared += ClearMagicSearch;
 		HandlesPanelScroll.Add(IsMagicStorageState);
 		Type baseSlot = mod.Code.GetType(MagicStorageSlotName)?.BaseType;

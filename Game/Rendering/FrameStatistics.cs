@@ -7,6 +7,7 @@ internal static class FrameStatistics
 {
     private const string SampleKey = "MobileLauncher.FrameStatistics";
     private static readonly double[] frameTimes = new double[1024];
+    private static readonly double sampleSeconds = Math.Clamp(BuiltinPatchSettings.Integer("mobile-fullscreen", "sampleMs", 1000), 250, 2000) / 1000d;
     private static long started;
     private static long previousPresent;
     private static int frames;
@@ -38,7 +39,7 @@ internal static class FrameStatistics
         previousPresent = now;
         frames++;
         double elapsed = Stopwatch.GetElapsedTime(started, now).TotalSeconds;
-        if (elapsed < 1) return;
+        if (elapsed < sampleSeconds) return;
 
         int count = Math.Min(sampleCount, frameTimes.Length);
         Array.Sort(frameTimes, 0, count);

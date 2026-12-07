@@ -8,7 +8,18 @@
     "targetMod": "NoxusBoss",
     "required": false,
     "defaultEnabled": true,
-    "gameplaySystem": "MobileJoystick.StargazingTouch"
+    "gameplaySystem": "MobileJoystick.StargazingTouch",
+    "settings": [
+      {
+        "key": "panPercent",
+        "label": "观星拖动灵敏度（%）",
+        "type": "integer",
+        "default": 100,
+        "min": 25,
+        "max": 300
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/16606389823926347013/BFC7EE535D701DFE3FB3A188DE266DE1EEDD3685/?imw=128&imh=128&ima=fit"
   },
   {
     "id": "noxus-particle-indices",
@@ -19,6 +30,16 @@
     "targetMod": "NoxusBoss",
     "targetModVersion": "1.2.31",
     "entryPoint": "MobileLauncher.Patches.ModTargets.NoxusParticleIndices",
-    "required": false
+    "required": false,
+    "settings": [
+      {
+        "key": "maxCacheKiB",
+        "label": "索引缓存上限（KiB）",
+        "type": "integer",
+        "default": 4096,
+        "min": 64,
+        "max": 16384
+      }
+    ]
   }
 ]

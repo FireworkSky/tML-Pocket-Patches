@@ -8,6 +8,7 @@
     "targetMod": "TweakItRecipes",
     "required": false,
     "defaultEnabled": true,
-    "gameplaySystem": "MobileJoystick.TouchRecipeLookup"
+    "gameplaySystem": "MobileJoystick.TouchRecipeLookup",
+    "workshopPreview": "https://images.steamusercontent.com/ugc/12201282583896757201/2FD0B34B68930BF6E03A0B7490941F918DAEAA21/?imw=128&imh=128&ima=fit"
   }
 ]

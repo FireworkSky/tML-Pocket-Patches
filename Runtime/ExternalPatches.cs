@@ -7,10 +7,11 @@ using Terraria.ModLoader;
 namespace MobileLauncher.Patches.ModTargets;
 
 internal sealed record ExternalFeature(string Id, string EntryPoint, string TargetMod, string[] TargetModVersions,
-    string TargetVersion, string Root, string[] Sources, string Assembly, string StatusFile);
+    string TargetVersion, string Root, string[] Sources, string Assembly, string StatusFile, JsonElement? Values = null);
 
 internal static class ExternalPatches
 {
+    private static readonly JsonElement EmptySettings = JsonSerializer.SerializeToElement(new Dictionary<string, object>());
     private static string? Plan => Environment.GetEnvironmentVariable("TML_EXTERNAL_PATCH_PLAN");
     internal static bool HasSelection => !string.IsNullOrEmpty(Plan) && File.Exists(Plan);
 
@@ -48,7 +49,7 @@ internal static class ExternalPatches
                 var type = context.LoadFromAssemblyPath(file).GetType(feature.EntryPoint, throwOnError: true)!;
                 if (!typeof(IPocketPatch).IsAssignableFrom(type)) throw new InvalidDataException("Expected IPocketPatch: " + type.FullName);
                 lease.Patch = (IPocketPatch)Activator.CreateInstance(type)!;
-                lease.Patch.Install(new(typeof(ModLoader).Assembly, target?.Code));
+                lease.Patch.Install(new(typeof(ModLoader).Assembly, target?.Code) { Settings = feature.Values ?? EmptySettings });
                 applied.Add(lease);
                 lease = null;
                 Report(feature, "active", "");

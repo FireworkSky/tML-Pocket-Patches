@@ -56,3 +56,9 @@ For a precompiled assembly, replace `sources` with `"assembly": "Lifecycle.dll"`
 For mod patches set `scope` to `mod`, set package-level `targetMod` to the internal mod name, and optionally set a feature's `targetModVersions` to an array of exact versions. Empty or omitted versions match any loaded version. Optional `targetVersion` restricts tModLoader to a dotted version or version prefix. Changes take effect at the next launch. Features are applied again after in-game content reloads.
 
 The first source patch needs the launcher's downloadable .NET reference pack. The game supplies Roslyn. The compiler can reference tModLoader, FNA, ReLogic, RuntimeDetour, the SDK and the targeted mod. It caches successful compilations per instance using the source, compiler and reference contents. Check the feature's last-run status and game log for target mismatches and compiler messages, including source paths and line numbers.
+
+### Patch settings
+
+Open the settings button on a patch in the launcher. A feature in a .tmlpatch manifest may declare a `settings` array. Each field has a unique `key`, a display `label`, a `type` and a typed `default`. Use `boolean` for switches, `integer` with inclusive `min` and `max` for numbers, or `choice` with a `choices` array of strings. A standalone .cs file can declare the same array in a single `// pocket-settings: [...]` line as shown in [Lifecycle.cs](Examples/Lifecycle.cs).
+
+Saved values belong to the active instance and feature. A changed code package starts with the new revision’s defaults. At installation the launcher supplies the validated values as the JSON object `context.Settings`. For example, read an integer with `context.Settings.GetProperty("budget").GetInt32()`. Older packages receive an empty object. Editing settings does not enable external code.

@@ -12,6 +12,7 @@ namespace MobileJoystick;
 internal sealed class StargazingTouch : MobileSystem
 {
 	private static Func<bool> isActive;
+	private static readonly float panMultiplier = Math.Clamp(MobileLauncher.Patches.BuiltinPatchSettings.Integer("touch-noxusboss", "panPercent", 100), 25, 300) / 100f;
 	private static Func<Vector2> getOffset;
 	private static Action<Vector2> setOffset;
 	private static Hook movementHook;
@@ -137,7 +138,7 @@ internal sealed class StargazingTouch : MobileSystem
 			if (dragging && touch.Position != last) {
 				// NoxusBoss draws selectable objects at ViewOffset * 1.5 and
 				// clamps ViewOffset in its own camera update before drawing.
-				setOffset(getOffset() + (touch.Position - last) * scale / 1.5f);
+				setOffset(getOffset() + (touch.Position - last) * scale * panMultiplier / 1.5f);
 				last = touch.Position;
 			}
 			if (touch.State == TouchLocationState.Released) {

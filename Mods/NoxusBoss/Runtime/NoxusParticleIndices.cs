@@ -9,6 +9,7 @@ namespace MobileLauncher.Patches.ModTargets;
 
 internal sealed class NoxusParticleIndices
 {
+    private readonly int maxIndices = Math.Clamp(BuiltinPatchSettings.Integer("noxus-particle-indices", "maxCacheKiB", 4096), 64, 16384) * 1024 / sizeof(int);
     private int[] indices = Array.Empty<int>();
     private readonly object resizeLock = new();
 
@@ -41,7 +42,7 @@ internal sealed class NoxusParticleIndices
     private bool TryUpload(DynamicIndexBuffer? buffer, int count)
     {
         // For unusually large systems keep the mod's pooled path instead of retaining a large array.
-        if (count < 0 || count > 1024 * 1024 || count % 6 != 0) return false;
+        if (count < 0 || count > maxIndices || count % 6 != 0) return false;
         if (buffer != null) buffer.SetData(GetIndices(count), 0, count);
         return true;
     }

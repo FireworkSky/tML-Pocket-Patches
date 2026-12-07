@@ -1,3 +1,4 @@
+using MobileLauncher.Patches;
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -74,6 +75,7 @@ public sealed partial class MobileExternalUiSystem
 
 	private static void FindSilkyPanels()
 	{
+		if (!BuiltinPatchSettings.Flag("touch-silkyuiframework", "panelInput")) return;
 		if (ModLoader.TryGetMod("SilkyUIFramework", out Mod silky)) {
 			silkyLayerType = silky.Code.GetType("SilkyUIFramework.SilkyUILayer");
 			PropertyInfo uiProp = silkyLayerType?.GetProperty("SilkyUI", BindingFlags.NonPublic | BindingFlags.Instance);

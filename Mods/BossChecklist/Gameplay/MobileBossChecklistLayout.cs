@@ -1,3 +1,4 @@
+using MobileLauncher.Patches;
 using System;
 using System.ComponentModel;
 using System.Reflection;
@@ -12,6 +13,7 @@ public sealed partial class MobileExternalUiSystem
 {
 	private static void RegisterBossLogButton()
 	{
+		if (!BuiltinPatchSettings.Flag("touch-bosschecklist", "layout")) return;
 		if (!ModLoader.TryGetMod("BossChecklist", out Mod mod)) return;
 		Assembly code = mod.Code;
 		var systemType = code.GetType("BossChecklist.Systems.BossLogSystem");

@@ -1,3 +1,4 @@
+using MobileLauncher.Patches;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
@@ -30,7 +31,7 @@ public sealed partial class MobileExternalUiSystem
 	{
 		if (ModLoader.TryGetMod("CheatSheet", out Mod cheat)) {
 			var clip = cheat.GetType().GetMethod("GetClippingRectangle", Flags, null, [typeof(SpriteBatch), typeof(Rectangle)], null);
-			if (clip?.IsStatic == true && clip.ReturnType == typeof(Rectangle)) {
+			if (BuiltinPatchSettings.Flag("touch-cheatsheet", "scrollClip") && clip?.IsStatic == true && clip.ReturnType == typeof(Rectangle)) {
 				try { cheatSheetClipHook = new Hook(clip, (Func<Func<SpriteBatch, Rectangle, Rectangle>, SpriteBatch, Rectangle, Rectangle>)ClipCheatSheet); }
 				catch (Exception error) { MobileControlsSession.Logger.Warn("Could not bind CheatSheet's nested scroll clip", error); }
 			}

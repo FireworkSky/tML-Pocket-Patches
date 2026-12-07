@@ -1,3 +1,4 @@
+using MobileLauncher.Patches;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
@@ -25,6 +26,7 @@ public partial class MobileInventorySystem
 	internal void LoadImproveInventory()
 	{
 		LoadStatsLayout();
+		if (!BuiltinPatchSettings.Flag("touch-improvegame", "mobileTrash")) return;
 		if (!ModLoader.TryGetMod("ImproveGame", out var mod)) return;
 		const string ns = "ImproveGame.UI.AutoTrash.";
 		var type = mod.Code.GetType(ns + "AutoTrashPlayer");

@@ -1,3 +1,4 @@
+using MobileLauncher.Patches;
 using System;
 using System.Reflection;
 using Microsoft.Xna.Framework;
@@ -110,7 +111,8 @@ public sealed partial class MobileExternalUiSystem
 		UIElement target = QuerySlotAncestor(hovered);
 		if (target != null) return target;
 
-		float distanceSquared = 16 * 16;
+		int radius = BuiltinPatchSettings.Integer("touch-recipebrowser", "queryRadius", 16);
+		float distanceSquared = radius * radius;
 		FindNearbyQuerySlot(hovered ?? root, root, point, ref target, ref distanceSquared);
 		return target;
 	}

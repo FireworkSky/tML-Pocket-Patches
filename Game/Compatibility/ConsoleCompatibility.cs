@@ -27,8 +27,14 @@ internal static class ConsoleCompatibility
         }
         foreach (var name in new[] { "Clear", "ResetColor" })
             Patch(typeof(Console).GetMethod(name, flags)!, _ => null);
+        var key = BuiltinPatchSettings.Choice("mobile-console", "readKey", "Enter") switch
+        {
+            "Space" => new ConsoleKeyInfo(' ', ConsoleKey.Spacebar, false, false, false),
+            "Escape" => new ConsoleKeyInfo('\u001b', ConsoleKey.Escape, false, false, false),
+            _ => new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false)
+        };
         foreach (var method in typeof(Console).GetMethods(flags).Where(method => method.Name == "ReadKey"))
-            Patch(method, _ => new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+            Patch(method, _ => key);
         Patch(typeof(PosixSignalRegistration).GetMethod("Create", flags)!, _ => null);
         // Keep stdout/stderr and encoding owned by the existing runtime logger.
         // Do not import the upstream ReadLine infinite wait: this launcher has no stdin pipe.

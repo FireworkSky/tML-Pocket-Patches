@@ -1,3 +1,4 @@
+using MobileLauncher.Patches;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Input.Touch;
@@ -78,7 +79,8 @@ public sealed class MobileCalamityMechInput : MobileSystem
 			foreach (Projectile panel in Main.ActiveProjectiles) {
 				if (!IsLocalPanel(panel)) continue;
 				Rectangle bounds = panel.Hitbox;
-				bounds.Inflate(10, 10);
+				int padding = BuiltinPatchSettings.Integer("calamity-mech-input", "hitPadding", 10);
+				bounds.Inflate(padding, padding);
 				if (!bounds.Contains(world.ToPoint())) continue;
 				contactId = touch.Id;
 				pendingPanel = panel;

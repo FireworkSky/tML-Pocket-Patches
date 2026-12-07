@@ -1,3 +1,4 @@
+using MobileLauncher.Patches;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -142,8 +143,10 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		if (calamity.Code.GetType("CalamityMod.CalamityUtils")?.GetMethod("IsEnchanted", Flags, null, new[] { typeof(Item) }, null)
 			is { IsStatic: true } isEnchanted && isEnchanted.ReturnType == typeof(bool))
 			isCalamityEnchanted = isEnchanted.CreateDelegate<Func<Item, bool>>();
-		RegisterHorizontalDash(calamity.Code);
-		RegisterOmnidirectionalDash(calamity.Code);
+		if (BuiltinPatchSettings.Flag("touch-calamitymod", "touchDash")) {
+			RegisterHorizontalDash(calamity.Code);
+			RegisterOmnidirectionalDash(calamity.Code);
+		}
 		RegisterCharger(calamity);
 		RegisterDifficultyLayout(calamity.Code);
 		configType = calamity.Code.GetType("CalamityMod.CalamityClientConfig");

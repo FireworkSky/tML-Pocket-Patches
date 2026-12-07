@@ -1,3 +1,4 @@
+using MobileLauncher.Patches;
 using System;
 using System.Linq;
 using System.Reflection;
@@ -15,7 +16,7 @@ public partial class MobileInventorySystem
 
     internal void LoadFargoInventory()
     {
-        LoadUpperSkill();
+        if (BuiltinPatchSettings.Flag("touch-fargowiltassouls", "skillButton")) LoadUpperSkill();
         LoadFargoLayout();
     }
 

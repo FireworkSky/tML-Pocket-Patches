@@ -15,7 +15,10 @@ public sealed class PocketPatchAttribute(string id, string name, string version,
     public string TargetModVersion { get; } = targetModVersion;
 }
 
-public sealed record PatchContext(Assembly Game, Assembly? TargetMod);
+public sealed record PatchContext(Assembly Game, Assembly? TargetMod)
+{
+    public System.Text.Json.JsonElement Settings { get; init; }
+}
 
 public interface IPocketPatch : IDisposable
 {

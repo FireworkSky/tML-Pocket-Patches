@@ -72,7 +72,6 @@ public static class HotLoopPoolingPatch
 
     private static readonly Stopwatch TileDrawStopwatch = new();
     private static readonly Stopwatch WallDrawStopwatch = new();
-    private static DepthStencilState? _cachedDepthEnabledState;
 
     private static long _uiTextureAvailableExpiresAt;
     private static bool _uiTextureAvailableCached;
@@ -164,6 +163,17 @@ public static class HotLoopPoolingPatch
                     ilOptimizations++;
                 }
 
+                GuardedHookResult renderBlackDepthResult = IlConflictGuard.TryInstallILHook(
+                    "HotLoopPooling.RenderBlackDepthState",
+                    PerfPatchManager.Method(typeof(Main), "RenderBlack"),
+                    TryApplyRenderWallsDepthStateCache,
+                    config: hookOrder);
+                if (renderBlackDepthResult.Hook is not null)
+                {
+                    created.Add(renderBlackDepthResult.Hook);
+                    ilOptimizations++;
+                }
+
                 created.Add(new Hook(
                     PerfPatchManager.Method(typeof(Main), "DrawFPS"),
                     (DrawFpsHook)OnDrawFPS,
@@ -183,7 +193,7 @@ public static class HotLoopPoolingPatch
                 simdActive = true;
             }
 
-            created.Add(new StateResetDisposable());
+            created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfHotLoop] Active: hotLoopPool={(config.HotLoopPooling ? "on" : "off")} " +
                 $"(controls={controlsOptimized}, il={ilOptimizations}), " +
@@ -214,20 +224,7 @@ public static class HotLoopPoolingPatch
         return WallDrawStopwatch;
     }
 
-    internal static DepthStencilState GetDepthEnabledState()
-    {
-        DepthStencilState? state = _cachedDepthEnabledState;
-        if (state is null || state.IsDisposed)
-        {
-            state = new DepthStencilState
-            {
-                DepthBufferEnable = true,
-            };
-            _cachedDepthEnabledState = state;
-        }
-
-        return state;
-    }
+    internal static DepthStencilState GetDepthEnabledState() => DepthStencilState.Default;
 
     internal static string FormatFpsReadout(int frameRate, int totalLiquids, int gfxQualityPercent, string? debugWords)
     {
@@ -491,9 +488,9 @@ public static class HotLoopPoolingPatch
 
         int y = Main.gameMenu ? 4 : Main.screenHeight - 24;
         var position = new Vector2(4f, y);
-        Vector2 measured = FontAssets.MouseText.Value.MeasureString(text);
         if (PlayerInput.SettingsForUI.ShowGamepadHints && !Main.gameMenu)
         {
+            Vector2 measured = FontAssets.MouseText.Value.MeasureString(text);
             position.X = (Main.screenWidth - 4) - measured.X;
         }
 
@@ -555,8 +552,16 @@ public static class HotLoopPoolingPatch
         work.HoneyDecay = Vector128.Create(honey.X, honey.Y, honey.Z, 0f);
         work.Random = _getLightRandom(self);
 
-        ParallelAndLockPatch.For(0, width, BlurColumnsAction, work);
-        ParallelAndLockPatch.For(0, height, BlurRowsAction, work);
+        try
+        {
+            ParallelAndLockPatch.For(0, width, BlurColumnsAction, work);
+            ParallelAndLockPatch.For(0, height, BlurRowsAction, work);
+        }
+        finally
+        {
+            work.Colors = Array.Empty<Vector3>();
+            work.Mask = Array.Empty<LightMaskMode>();
+        }
     }
 
     private static bool TryInstallUiTextureAvailableCache(List<IDisposable> created, DetourConfig hookOrder)
@@ -793,20 +798,8 @@ public static class HotLoopPoolingPatch
         _lastGfxQualityPercent = int.MinValue;
         _lastDebugWords = null;
         _cachedFpsText = string.Empty;
-
-        DepthStencilState? state = _cachedDepthEnabledState;
-        _cachedDepthEnabledState = null;
-        if (state is not null && !state.IsDisposed)
-        {
-            try
-            {
-                state.Dispose();
-            }
-            catch
-            {
-                // Ignore graphics device teardown races on unload.
-            }
-        }
+        SharedBlurWork.Colors = Array.Empty<Vector3>();
+        SharedBlurWork.Mask = Array.Empty<LightMaskMode>();
     }
 
     private sealed class StateResetDisposable : IDisposable

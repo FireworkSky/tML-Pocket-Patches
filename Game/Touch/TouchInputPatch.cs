@@ -1,8 +1,10 @@
 using System;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
+using System.Threading;
 using MobileLauncher.Bootstrap.Compatibility;
 using MonoMod.RuntimeDetour;
 using Microsoft.Xna.Framework;
@@ -42,6 +44,7 @@ internal static class TouchInputPatch
     [DllImport("main", EntryPoint = "tml_pocket_hardware_input_active")]
     private static extern int HardwareInputActive();
     private static bool _usingHardwareMouse;
+    private static long _hardwareMouseSeq;
     private static bool _hasNativeMouse;
     private static long _nextIdleMousePollMs;
     private static int _lastNativeMouseX, _lastNativeMouseY, _lastNativeScrollWheel;
@@ -98,6 +101,7 @@ internal static class TouchInputPatch
                 hooks.Add(CreateCursorVisibilityHook(method));
             }
         }
+        AppContext.SetData("MobileLauncher.HardwareMouseSeq", (Func<long>)(() => Volatile.Read(ref _hardwareMouseSeq)));
         Patcher.Log($"Adapter applied; native contacts -> FNA -> MobileJoystick; capacity={_touches.Length}.");
     }
 
@@ -289,7 +293,11 @@ internal static class TouchInputPatch
         {
             var pointer = SDL2.SDL.SDL_GetTouchFinger(device, i);
             if (pointer == IntPtr.Zero) continue;
-            var finger = Marshal.PtrToStructure<SDL2.SDL.SDL_Finger>(pointer);
+            SDL2.SDL.SDL_Finger finger;
+            unsafe
+            {
+                finger = Unsafe.ReadUnaligned<SDL2.SDL.SDL_Finger>((void*)pointer);
+            }
             int id = (int)finger.id;
             var position = new Vector2(
                 (float)Math.Round(finger.x * TouchPanel.DisplayWidth),
@@ -428,6 +436,7 @@ internal static class TouchInputPatch
                     if (hwAnyButton || hwMoved || hwScrolled)
                     {
                         _usingHardwareMouse = true;
+                        Interlocked.Increment(ref _hardwareMouseSeq);
                         _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
                     }
                     else if (PlayerInput.UsingGamepad)

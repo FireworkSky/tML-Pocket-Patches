@@ -37,7 +37,7 @@ public static class Patcher
     private static int lastNativeTargetFps;
     internal static string? LastError { get; private set; }
 
-    internal static void AttachBridge(IAndroidBridge? androidBridge, int frameCap)
+    internal static void AttachBridge(IAndroidBridge? androidBridge, int frameCap = 120)
     {
         bridge = androidBridge;
         foregroundFrameCap = frameCap;
@@ -197,6 +197,7 @@ public static class Patcher
         foreach (var hook in hooks.AsEnumerable().Reverse()) hook.Dispose();
         hooks.Clear();
         pacer.Reset();
+        stockPacer.Reset();
         bridge = null;
         lastNativeTargetFps = 0;
     }

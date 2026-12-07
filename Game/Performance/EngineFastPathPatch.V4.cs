@@ -236,7 +236,8 @@ internal static partial class EngineFastPathPatch
         pylonOk = TryInstallGroup("pylonRangeO1", created, g => InstallPylonRangeFastPath(g, order), static () => { });
         chromaOk = TryInstallGroup("chromaDisable", created, g => InstallChromaDisable(g, order), static () => { });
         adjOk = TryInstallGroup("adjTilesThrottle", created, g => InstallAdjTilesThrottle(g, order), ResetAdjTilesState);
-        sceneOk = TryInstallGroup("sceneEffectCadence", created, g => InstallSceneEffectCadence(g, order), ResetSceneEffectState);
+        // Keep ModSceneEffect.SpecialVisuals at 60 Hz so custom boss/biome skies & screen shaders never stutter.
+        sceneOk = false;
     }
 
     private static void ResetV4State()
@@ -432,8 +433,14 @@ internal static partial class EngineFastPathPatch
 
     private static void OnWaterShaderPreDraw(WaterPreDrawOrig orig, WaterShaderData self, GameTime gameTime)
     {
-        if (Main.gameMenu ||
-            Main.drawToScreen ||
+        if (Main.gameMenu)
+        {
+            _liquidScanInitialized = false;
+            orig(self!, gameTime);
+            return;
+        }
+
+        if (Main.drawToScreen ||
             !Main.IsGraphicsDeviceAvailable ||
             self is null ||
             Main.SceneMetrics is null ||

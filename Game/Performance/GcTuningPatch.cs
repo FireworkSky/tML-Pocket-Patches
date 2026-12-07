@@ -27,13 +27,15 @@ internal static class GcTuningPatch
     private const long MinForcedBoundaryIntervalMs = 1000;
     private const long MinSoftBoundaryIntervalMs = 5000;
     private const long MemoryPressureCheckIntervalMs = 30000;
-    private const long EmergencyHeapFloorBytes = 1400L * 1024L * 1024L;
+    private const long MinEmergencyHeapFloorBytes = 384L * 1024L * 1024L;
+    private const long MaxEmergencyHeapFloorBytes = 6144L * 1024L * 1024L;
 
     private static readonly List<IDisposable> Hooks = new();
     private static readonly object SyncLock = new();
     private static volatile bool _inActiveGameplay;
     private static bool _latencyModeSupported = true;
     private static long _lastCollectTickMs;
+    private static long _lastCompactCollectTickMs;
     private static long _lastPressureCheckTickMs;
 
     internal static bool IsInitialized
@@ -57,25 +59,29 @@ internal static class GcTuningPatch
             }
         }
 
+        var createdHooks = new List<IDisposable>();
         try
         {
             var lifecycleOrder = new DetourConfig("app.com.tmlpocket.perf.gc.lifecycle", priority: 900);
-            var createdHooks = new List<IDisposable>
-            {
-                new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad, lifecycleOrder),
-                new Hook(Method(typeof(ModLoader), "Unload"), (UnloadHook)OnModLoaderUnload, lifecycleOrder),
-                new Hook(Method(typeof(Main), "DoUpdate", typeof(GameTime).MakeByRefType()), (DoUpdateHook)OnMainDoUpdate),
-                new Hook(Method(typeof(WorldGen), "FinishPlayWorld"), (Action<FinishPlayWorldOrig>)OnFinishPlayWorld),
-                new Hook(Method(typeof(WorldGen), "SaveAndQuitCallBack", typeof(object)), (Action<SaveAndQuitOrig, object>)OnSaveAndQuit),
-                new Hook(Method(typeof(NPC), "checkDead"), (CheckDeadHook)OnNpcCheckDead),
-            };
+            createdHooks.Add(new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad, lifecycleOrder));
+            createdHooks.Add(new Hook(Method(typeof(ModLoader), "Unload"), (UnloadHook)OnModLoaderUnload, lifecycleOrder));
+            createdHooks.Add(new Hook(Method(typeof(Main), "DoUpdate", typeof(GameTime).MakeByRefType()), (DoUpdateHook)OnMainDoUpdate));
+            createdHooks.Add(new Hook(Method(typeof(WorldGen), "FinishPlayWorld"), (Action<FinishPlayWorldOrig>)OnFinishPlayWorld));
+            createdHooks.Add(new Hook(Method(typeof(WorldGen), "SaveAndQuitCallBack", typeof(object)), (Action<SaveAndQuitOrig, object>)OnSaveAndQuit));
+            createdHooks.Add(new Hook(Method(typeof(NPC), "checkDead"), (CheckDeadHook)OnNpcCheckDead));
+
+            bool allowSustainedLowLatency = !GCSettings.IsServerGC && ShouldUseSustainedLowLatency(
+                Environment.GetEnvironmentVariable("TML_PERFORMANCE_PROFILE"),
+                Environment.GetEnvironmentVariable("DOTNET_GCConserveMemory"));
 
             lock (SyncLock)
             {
                 Hooks.AddRange(createdHooks);
+                createdHooks.Clear();
                 _inActiveGameplay = false;
-                _latencyModeSupported = !GCSettings.IsServerGC;
+                _latencyModeSupported = allowSustainedLowLatency;
                 _lastCollectTickMs = 0;
+                _lastCompactCollectTickMs = 0;
             }
 
             Console.WriteLine(
@@ -84,6 +90,11 @@ internal static class GcTuningPatch
         }
         catch (Exception ex)
         {
+            for (int i = createdHooks.Count - 1; i >= 0; i--)
+            {
+                createdHooks[i].Dispose();
+            }
+
             Shutdown();
             Console.WriteLine($"[MobilePerfGC] Initialization failed; rolled back: {ex}");
             return -1;
@@ -217,10 +228,31 @@ internal static class GcTuningPatch
     {
         bool wasActiveBoss = !Main.dedServ && npc.boss && npc.active;
         orig(npc);
-        if (wasActiveBoss && !npc.active)
+        if (wasActiveBoss && !npc.active && !HasAnyOtherActiveBoss(npc))
         {
             RequestSafeBoundaryCollect("boss-death", force: false);
         }
+    }
+
+    private static bool HasAnyOtherActiveBoss(NPC diedNpc)
+    {
+        NPC[]? npcs = Main.npc;
+        if (npcs is null)
+        {
+            return false;
+        }
+
+        int limit = Math.Min(Main.maxNPCs, npcs.Length);
+        for (int i = 0; i < limit; i++)
+        {
+            NPC? other = npcs[i];
+            if (other is not null && other.active && other.boss && !ReferenceEquals(other, diedNpc))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void EnterSustainedLowLatencyLocked()
@@ -272,7 +304,7 @@ internal static class GcTuningPatch
         }
 
         GCMemoryInfo info = GC.GetGCMemoryInfo();
-        if (info.HeapSizeBytes >= EmergencyHeapFloorBytes)
+        if (info.HeapSizeBytes >= ComputeEmergencyHeapFloorBytes(info.TotalAvailableMemoryBytes))
         {
             return true;
         }
@@ -308,6 +340,29 @@ internal static class GcTuningPatch
         }
     }
 
+    internal static bool ShouldUseSustainedLowLatency(string? performanceProfile, string? conserveMemoryEnv)
+    {
+        if (string.Equals(performanceProfile, "power-saving", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (int.TryParse(conserveMemoryEnv, out int conserve) && conserve >= 7)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    internal static long ComputeEmergencyHeapFloorBytes(long totalAvailableMemoryBytes)
+    {
+        if (totalAvailableMemoryBytes <= 0)
+        {
+            return MaxEmergencyHeapFloorBytes;
+        }
+        long scaled = (totalAvailableMemoryBytes / 100L) * 60L;
+        return Math.Clamp(scaled, MinEmergencyHeapFloorBytes, MaxEmergencyHeapFloorBytes);
+    }
+
     private static void CheckActiveGameplayMemoryPressure()
     {
         if ((Main.GameUpdateCount % 1800u) != 0u)
@@ -323,10 +378,11 @@ internal static class GcTuningPatch
 
         GCMemoryInfo info = GC.GetGCMemoryInfo();
         long highThreshold = info.HighMemoryLoadThresholdBytes;
+        long emergencyHeapFloor = ComputeEmergencyHeapFloorBytes(info.TotalAvailableMemoryBytes);
         // Android keeps system MemoryLoadBytes >=80% via Linux page cache; only intervene
         // when managed heap itself is genuinely large and system memory pressure is critical.
         if (highThreshold > 0 &&
-            info.HeapSizeBytes >= EmergencyHeapFloorBytes &&
+            info.HeapSizeBytes >= emergencyHeapFloor &&
             info.MemoryLoadBytes >= (highThreshold / 100L) * 93L)
         {
             RequestSafeBoundaryCollect("high-memory-pressure", force: false);
@@ -340,11 +396,18 @@ internal static class GcTuningPatch
 
         lock (SyncLock)
         {
-            if (_lastCollectTickMs != 0 && now - _lastCollectTickMs < minInterval)
+            // Keep compacting boundary collects (world-exit/mod-load) independent from prior non-compacting collects.
+            long lastTick = compact ? _lastCompactCollectTickMs : _lastCollectTickMs;
+            if (lastTick != 0 && now - lastTick < minInterval)
             {
                 return;
             }
+
             _lastCollectTickMs = now;
+            if (compact)
+            {
+                _lastCompactCollectTickMs = now;
+            }
         }
 
         if (compact)

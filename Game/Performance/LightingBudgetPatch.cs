@@ -6,6 +6,7 @@ using MobileLauncher.Bootstrap.Platform;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.Graphics.Light;
+using Terraria.ModLoader;
 
 namespace MobileLauncher.Patches.Performance;
 
@@ -29,6 +30,7 @@ public static class LightingBudgetPatch
     private static long _simTickCounter;
     private static long _lastLightSimTick;
     private static int _skippedCalls;
+    private static int _savedRenderCount = -1;
     private static bool _hasLastLightState;
     private static Vector2 _lastLightScreenPos;
     private static LightMode _lastLightMode;
@@ -39,19 +41,30 @@ public static class LightingBudgetPatch
         ArgumentNullException.ThrowIfNull(getThermalPressure);
 
         var created = new List<IDisposable>();
-        if (config.LightingUpdateBudget <= 0 && !config.ThermalAutoStepDown)
+        // Light thermal mode preserves lighting cadence and only softens dust budget.
+        bool thermalLightingStep = string.Equals(config.EffectiveThermalStepDownMode, PerfConfig.ThermalModeOn, StringComparison.Ordinal);
+        // Budget <= 1 means every-frame lighting: skip hooking DoLightTiles entirely unless thermal step-down can raise it.
+        if (config.LightingUpdateBudget <= 1 && !thermalLightingStep)
         {
             ResetState();
             return created;
         }
 
+        if (DetectHighFpsSupportMod())
+        {
+            ResetState();
+            Console.WriteLine("[MobilePerfLighting] HighFPSSupport detected; skipping DoLightTiles throttle hook.");
+            return created;
+        }
+
         _configuredLightingBudget = config.LightingUpdateBudget;
-        _thermalAutoStepDown = config.ThermalAutoStepDown;
+        _thermalAutoStepDown = thermalLightingStep;
         _getThermalPressure = getThermalPressure;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
         _simTickCounter = 0;
         _lastLightSimTick = 0;
         _skippedCalls = 0;
+        _savedRenderCount = -1;
         _hasLastLightState = false;
         _lastLightScreenPos = Vector2.Zero;
         _lastLightMode = default;
@@ -67,11 +80,11 @@ public static class LightingBudgetPatch
                 PerfPatchManager.Method(typeof(Main), "DoLightTiles"),
                 (DoLightTilesHook)OnDoLightTiles,
                 hookOrder));
-            created.Add(new StateResetDisposable());
+            created.Insert(0, new StateResetDisposable());
 
             Console.WriteLine(
                 $"[MobilePerfLighting] Active: lightingBudget={config.LightingUpdateBudget}, " +
-                $"thermalStep={(config.ThermalAutoStepDown ? "on" : "off")}.");
+                $"thermalStep={config.EffectiveThermalStepDownMode}.");
             return created;
         }
         catch
@@ -154,6 +167,7 @@ public static class LightingBudgetPatch
     {
         if (Main.dedServ || Main.gameMenu || Main.gamePaused || Main.drawSkip)
         {
+            RestoreSavedRenderCount();
             orig(main);
             RecordLightPass();
             return;
@@ -177,16 +191,35 @@ public static class LightingBudgetPatch
                 _lastLightSimTick,
                 _skippedCalls,
                 _hasLastLightState,
-                Main.renderNow,
+                Main.renderNow || Main.renderCount >= 4,
                 cameraJumped,
                 modeChanged))
         {
+            RestoreSavedRenderCount();
             orig(main);
             RecordLightPass();
             return;
         }
 
+        // Park renderCount at -1 while throttled so Main.DoDraw skips redundant offscreen RT re-renders
+        // until the next lighting pass restores the cycle phase.
+        if (Main.renderCount is >= 0 and <= 3)
+        {
+            _savedRenderCount = Main.renderCount;
+            Main.renderCount = -1;
+        }
+
         _skippedCalls++;
+    }
+
+    private static void RestoreSavedRenderCount()
+    {
+        if (Main.renderCount == -1 && _savedRenderCount >= 0)
+        {
+            Main.renderCount = _savedRenderCount;
+        }
+
+        _savedRenderCount = -1;
     }
 
     private static void RecordLightPass()
@@ -200,6 +233,11 @@ public static class LightingBudgetPatch
 
     private static void ResetState()
     {
+        if (Main.renderCount == -1)
+        {
+            Main.renderCount = _savedRenderCount >= 0 ? _savedRenderCount : 0;
+        }
+
         _configuredLightingBudget = 0;
         _thermalAutoStepDown = false;
         _getThermalPressure = null;
@@ -207,9 +245,22 @@ public static class LightingBudgetPatch
         _simTickCounter = 0;
         _lastLightSimTick = 0;
         _skippedCalls = 0;
+        _savedRenderCount = -1;
         _hasLastLightState = false;
         _lastLightScreenPos = Vector2.Zero;
         _lastLightMode = default;
+    }
+
+    private static bool DetectHighFpsSupportMod()
+    {
+        try
+        {
+            return ModLoader.HasMod("HighFPSSupport");
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private sealed class StateResetDisposable : IDisposable

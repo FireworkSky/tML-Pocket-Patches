@@ -17,4 +17,14 @@ The upstream console ReadLine infinite wait and custom stdin transport were deli
 
 Compile against a precompiled tML release using scripts/build/prepare-game-references.ps1. The project never copies game references to output. No game source build is involved. Preserve this notice and LICENSE with redistributed patch binaries.
 
+## Game and mod patches
+
+The launcher reads the same [catalog](Catalog/patch-catalog.json) that the managed assembly embeds. Each entry has a stable `id` used for saved selections, a patch `version`, a display name and description, a `scope` of `game` or `mod`, and a `required` flag. Optional entries start disabled. `targetVersion` lists supported tModLoader releases for a restricted built-in patch. `configFile` identifies an additional settings file when present.
+
+For a mod optimization, specify the internal mod name in `targetMod` and the exact supported mod version in `targetModVersion`. Register the implementation by patch ID in [TargetedPatches.cs](ModTargets/TargetedPatches.cs). The installer receives the loaded mod and returns a disposable hook. The client checks the actual mod after each content load, releases hooks at unload, and records activation or the reason for skipping in the game log.
+
+The Wrath of the Gods patch targets `NoxusBoss` 1.2.31. It reuses the CPU index array for fast particle systems and uploads the requested prefix to the current GPU buffer on each draw. Disable it in **Game patches → For mods** and restart to use the original implementation.
+
+Imported format-1 manifests declare launch arguments. They accept the same scope and target mod fields. A missing scope keeps the existing game-wide behavior. An imported mod manifest can omit the mod version to match any enabled version of that mod. Its optional `targetVersion` remains a tModLoader version prefix.
+
 The launcher repository keeps its real-assembly runtime harness under `managed/tests/MobileLauncher.Patches.RuntimeHarness`. Native polling is capped at 1 kHz in the FNA wait loop; MobileJoystick retains event edges separately. No phone data is used by that harness.

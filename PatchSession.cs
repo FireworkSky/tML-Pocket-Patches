@@ -49,6 +49,7 @@ public sealed class PatchSession : IDisposable
             if (Performance.AdpfPatch.Initialize(bridge) != 0)
                 Console.WriteLine("[MobilePatches] ADPF bridge patch initialization failed; continuing without ADPF hooks.");
             Console.WriteLine($"[MobilePatches] Ready; required=touch,fullscreen,console,resources; optional={string.Join(',', enabled)}; gcTuning={(enableGcTuning ? "on" : "off")}; perfSuite={(enablePerfSuite ? "on" : "off")}.");
+            ModTargets.TargetedPatches.Attach(session.hooks, enabled);
             return session;
         }
         catch

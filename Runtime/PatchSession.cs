@@ -100,6 +100,13 @@ public sealed class PatchSession : IDisposable
         var present = typeof(GraphicsDevice).GetMethod("Present", flags, null, Type.EmptyTypes, null)!;
         hooks.Add(new Hook(present, (PresentHook)((original, device) =>
         {
+            // An invisible layer may stop consuming buffers. Keep pumping game-thread
+            // uploads and callbacks without waiting for a swap or the display's vsync.
+            if (Environment.GetEnvironmentVariable("TML_BACKGROUND_MOD_LOAD") == "1")
+            {
+                Thread.Sleep(16);
+                return;
+            }
             Performance.AdpfPatch.OnBeforePresent(bridge);
             long presentStart = Stopwatch.GetTimestamp();
             if (FullscreenPresentPatch.PresentPrefix(device, bridge, out bool presented))

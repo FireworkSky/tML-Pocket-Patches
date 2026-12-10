@@ -214,11 +214,13 @@ internal static partial class EngineFastPathPatch
     private static bool _sceneLastBossActive;
     private static bool _sceneValid;
 
-    // V6.3: LiquidRenderer dry-viewport skip
+    // V6.3: LiquidRenderer dry-viewport + per-type (normal/shimmer) skip
     private static Func<LiquidRenderer, Delegate?>? _liquidGetWaveFilters;
     private static Action<LiquidRenderer, Rectangle>? _liquidSetDrawArea;
     private static bool _liquidScanInitialized;
     private static bool _liquidViewportHasAny = true;
+    private static bool _liquidViewportHasNormal = true;
+    private static bool _liquidViewportHasShimmer = true;
     private static bool _liquidWasActive = true;
     private static bool _liquidDryFastActive;
     private static Rectangle _lastLiquidDrawArea;
@@ -733,7 +735,8 @@ internal static partial class EngineFastPathPatch
             TeleportPylonInfo info = pylons[idx];
             int px = info.PositionInTiles.X;
             int py = info.PositionInTiles.Y;
-            if (!WorldGen.InWorld(px, py))
+            // Generous pre-check (max reasonable pylon footprint <= 16x16 tiles) skips distant TileObjectData lookups.
+            if (px > maxX || px + 16 < minX || py > maxY || py + 16 < minY || !WorldGen.InWorld(px, py))
             {
                 continue;
             }
@@ -1043,6 +1046,8 @@ internal static partial class EngineFastPathPatch
             : null;
         _liquidScanInitialized = false;
         _liquidViewportHasAny = true;
+        _liquidViewportHasNormal = true;
+        _liquidViewportHasShimmer = true;
         _liquidWasActive = true;
         _liquidDryFastActive = false;
 
@@ -1057,15 +1062,19 @@ internal static partial class EngineFastPathPatch
         {
             _liquidScanInitialized = true;
             _liquidViewportHasAny = true;
+            _liquidViewportHasNormal = true;
+            _liquidViewportHasShimmer = true;
             _liquidWasActive = true;
             _liquidDryFastActive = false;
             orig(self!, drawArea);
             return;
         }
 
-        bool hasLiquid = ViewportHasAnyLiquid(drawArea);
+        bool hasLiquid = ViewportHasAnyLiquid(drawArea, out bool hasNormal, out bool hasShimmer);
         _liquidScanInitialized = true;
         _liquidViewportHasAny = hasLiquid;
+        _liquidViewportHasNormal = hasNormal;
+        _liquidViewportHasShimmer = hasShimmer;
 
         if (hasLiquid)
         {
@@ -1096,7 +1105,7 @@ internal static partial class EngineFastPathPatch
         _liquidDryFastActive = true;
     }
 
-    private static bool ViewportHasAnyLiquid(Rectangle drawArea)
+    private static bool ViewportHasAnyLiquid(Rectangle drawArea, out bool hasNormal, out bool hasShimmer)
     {
         uint tick = Main.GameUpdateCount;
         if (_hasLiquidScanCache &&
@@ -1105,6 +1114,8 @@ internal static partial class EngineFastPathPatch
             drawArea == _lastLiquidDrawArea &&
             unchecked(tick - _lastLiquidScanTick) < 15u)
         {
+            hasNormal = false;
+            hasShimmer = false;
             return false;
         }
 
@@ -1114,6 +1125,8 @@ internal static partial class EngineFastPathPatch
             _lastLiquidDrawArea = drawArea;
             _lastLiquidScanTick = tick;
             _hasLiquidScanCache = true;
+            hasNormal = false;
+            hasShimmer = false;
             return false;
         }
 
@@ -1122,16 +1135,37 @@ internal static partial class EngineFastPathPatch
         int x1 = Math.Min(Main.maxTilesX, drawArea.X + drawArea.Width + 2);
         int y1 = Math.Min(Main.maxTilesY, drawArea.Y + drawArea.Height + 2);
 
+        hasNormal = false;
+        hasShimmer = false;
         for (int x = x0; x < x1; x++)
         {
             for (int y = y0; y < y1; y++)
             {
-                if (Main.tile[x, y].LiquidAmount != 0)
+                Tile tile = Main.tile[x, y];
+                if (tile.LiquidAmount != 0)
                 {
-                    _hasLiquidScanCache = false;
-                    return true;
+                    if (tile.LiquidType == LiquidID.Shimmer)
+                    {
+                        hasShimmer = true;
+                    }
+                    else
+                    {
+                        hasNormal = true;
+                    }
+
+                    if (hasNormal && hasShimmer)
+                    {
+                        _hasLiquidScanCache = false;
+                        return true;
+                    }
                 }
             }
+        }
+
+        if (hasNormal || hasShimmer)
+        {
+            _hasLiquidScanCache = false;
+            return true;
         }
 
         _lastLiquidDrawArea = drawArea;
@@ -1149,7 +1183,7 @@ internal static partial class EngineFastPathPatch
         float globalAlpha,
         bool isBackgroundDraw)
     {
-        if (_liquidDryFastActive)
+        if (_liquidDryFastActive || (_liquidScanInitialized && !_liquidViewportHasNormal))
         {
             return;
         }
@@ -1164,7 +1198,7 @@ internal static partial class EngineFastPathPatch
         Vector2 drawOffset,
         bool isBackgroundDraw)
     {
-        if (_liquidDryFastActive)
+        if (_liquidDryFastActive || (_liquidScanInitialized && !_liquidViewportHasShimmer))
         {
             return;
         }
@@ -1178,6 +1212,8 @@ internal static partial class EngineFastPathPatch
         _liquidSetDrawArea = null;
         _liquidScanInitialized = false;
         _liquidViewportHasAny = true;
+        _liquidViewportHasNormal = true;
+        _liquidViewportHasShimmer = true;
         _liquidWasActive = true;
         _liquidDryFastActive = false;
         _hasLiquidScanCache = false;

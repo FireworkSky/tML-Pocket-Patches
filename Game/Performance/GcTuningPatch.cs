@@ -38,6 +38,7 @@ internal static class GcTuningPatch
     private static long _lastCollectTickMs;
     private static long _lastCompactCollectTickMs;
     private static long _lastPressureCheckTickMs;
+    private static uint _pressureCheckTicks;
 
     internal static bool IsInitialized
     {

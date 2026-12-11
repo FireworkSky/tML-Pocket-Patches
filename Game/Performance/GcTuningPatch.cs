@@ -182,7 +182,7 @@ internal static class GcTuningPatch
                 }
             }
 
-            if (activeGameplay)
+            if (activeGameplay && ((++_pressureCheckTicks & 0xFF) == 0))
             {
                 CheckActiveGameplayMemoryPressure();
             }

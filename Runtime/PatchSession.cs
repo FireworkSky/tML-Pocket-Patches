@@ -28,7 +28,9 @@ public sealed class PatchSession : IDisposable
             Compatibility.ConsoleCompatibility.Install(session.hooks);
             if (Environment.GetEnvironmentVariable("TML_DEDICATED_SERVER") == "1")
             {
+                if (IsTruthyEnv("TML_FAST_MOD_LOAD")) session.InstallFastModLoad();
                 session.hooks.Add(Hosting.DedicatedServer.InstallServerListener());
+                Hosting.DedicatedServer.InstallLoadProgress(session.hooks);
                 return session;
             }
             Touch.TouchInputPatch.Apply(session.hooks, game);

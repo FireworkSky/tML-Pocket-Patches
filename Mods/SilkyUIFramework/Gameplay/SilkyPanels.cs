@@ -16,6 +16,22 @@ public sealed partial class MobileExternalUiSystem
 	private static List<(object Ui, float Scale, string Name)> visibleSilkyPanels = new(), drawingSilkyPanels = new();
 	private static readonly Dictionary<object, int> silkyLayerOrder = new(ReferenceEqualityComparer.Instance);
 	private static readonly HashSet<object> finishedSilkyUis = new(ReferenceEqualityComparer.Instance);
+	private static int silkyPickTraceCount;
+
+	internal static void TraceSilkyPress(Vector2 screen, int finger)
+	{
+		if (silkyPickTraceCount >= 48) return;
+		foreach (var (ui, scale, _) in drawingSilkyPanels) {
+			var root = silkyRoot?.Invoke(ui);
+			if (root?.GetType().FullName != "ImproveGame.Modules.InfiniteBuff.UserInterface.InfiniteBuffController"
+				|| silkyEnabled?.Invoke(root) != true) continue;
+			var local = SilkyScreenPoint(ui, screen, scale);
+			var hit = silkyGetElement?.Invoke(root, local);
+			silkyPickTraceCount++;
+			Console.WriteLine($"[SilkyTouch] pick screen={screen} local={local} hit={hit?.GetType().Name ?? "-"} front={ReferenceEquals(FrontmostSilkyUi(screen), ui)} inventoryOwner={MobileInventorySystem.OwnsContact(finger)} buttonOwner={MobileJoystickInput.ButtonOwnsContact(finger)} stickOwner={MobileJoystickInput.IsStickFinger(finger)}");
+			break;
+		}
+	}
 
 	internal static bool IsOpenSilkyPanel(GameInterfaceLayer layer) => SilkyLayerUi(layer) is { } ui
 		&& silkyRoot?.Invoke(ui) is { } root && silkyEnabled?.Invoke(root) == true && silkyInteractable?.Invoke(root) == true;
@@ -101,6 +117,7 @@ public sealed partial class MobileExternalUiSystem
 
 	private static void UnloadSilkyPanels()
 	{
+		silkyPickTraceCount = 0;
 		silkyInputHook?.Dispose();
 		silkyInputHook = null;
 		UnloadSilkyLayout();
@@ -188,7 +205,7 @@ public sealed partial class MobileExternalUiSystem
 			if (!silkyLayerOrder.TryGetValue(ui, out int order) || order < minLayer || panels == visibleSilkyPanels && finishedSilkyUis.Contains(ui)) continue;
 			object root = silkyRoot?.Invoke(ui);
 			if (root != null && silkyEnabled?.Invoke(root) == true && silkyInteractable?.Invoke(root) == true
-				&& silkyGetElement?.Invoke(root, SilkyLocalPoint(ui, point / scale)) is object hit) {
+				&& silkyGetElement?.Invoke(root, SilkyScreenPoint(ui, point, scale)) is object hit) {
 				if (silkyIgnoresMouse?.Invoke(hit) == true || silkyDisablesMouse?.Invoke(hit) == true) continue;
 				if (silkyBoundsRect != null && silkyBoundsOwnerType?.IsInstanceOfType(hit) == true) {
 					Vector4 box = silkyBoundsRect(hit);

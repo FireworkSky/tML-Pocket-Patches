@@ -379,6 +379,11 @@ internal static class LuminancePerfPatch
             return created;
         }
 
+        if (ModLoader.HasMod("NoxusBoss"))
+        {
+            return created;
+        }
+
         if (!ModLoader.TryGetMod("Luminance", out Mod? luminanceMod) || luminanceMod?.Code is null)
         {
             return created;

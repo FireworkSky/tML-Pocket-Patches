@@ -154,7 +154,7 @@ internal static class WorldRenderFastPathPatch
 
         var order = new DetourConfig("app.com.tmlpocket.perf.worldrender", priority: 901);
 
-        int bgSliceHooks = InstallBackgroundSliceCollapse(created, order);
+        int bgSliceHooks = config.RenderTargetCadence < 0 ? InstallBackgroundSliceCollapse(created, order) : 0;
         bool darkTileOk = TryInstallDarkPlainTileSkip(created, order);
         bool liquidBehindOk = TryInstallDrawLiquidBehindTiles(created, order);
         string drawBlackMode = TryInstallDrawBlack(created, order);
@@ -433,28 +433,9 @@ internal static class WorldRenderFastPathPatch
         }
     }
 
-    private static readonly Func<bool>? IsWaterCleanEmptyDelegate = ResolveIsWaterCleanEmpty();
-
-    private static Func<bool>? ResolveIsWaterCleanEmpty()
-    {
-        try
-        {
-            MethodInfo? m = typeof(RenderTargetCachePatch).GetProperty(
-                "IsWaterCleanEmpty",
-                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)?.GetGetMethod(true);
-            return m is not null ? (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), m) : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static bool IsWaterCleanEmptySafe() => IsWaterCleanEmptyDelegate is not null && IsWaterCleanEmptyDelegate();
-
     private static void OnDrawLiquidBehindTiles(DrawLiquidBehindOrig orig, TileDrawing self, int waterStyleOverride)
     {
-        if (!Main.drawToScreen && IsWaterCleanEmptySafe())
+        if (!Main.drawToScreen && RenderTargetCachePatch.IsWaterCleanEmpty)
         {
             return;
         }
@@ -572,7 +553,7 @@ internal static class WorldRenderFastPathPatch
 
     private static bool HasFullWaterFast(LiquidRenderer renderer, int x, int y)
     {
-        if (!Main.drawToScreen && IsWaterCleanEmptySafe())
+        if (!Main.drawToScreen && RenderTargetCachePatch.IsWaterCleanEmpty)
         {
             return false;
         }
@@ -648,7 +629,7 @@ internal static class WorldRenderFastPathPatch
 
         bool edgeActive = LiquidEdgeRenderer.Active;
         bool showInvisible = Main.ShouldShowInvisibleWalls();
-        bool checkWater = !(!drawToScreen && IsWaterCleanEmptySafe());
+        bool checkWater = !(!drawToScreen && RenderTargetCachePatch.IsWaterCleanEmpty);
         LiquidRenderer? liquidRenderer = checkWater ? LiquidRenderer.Instance : null;
         Tilemap tilemap = Main.tile;
         bool[] blockLight = Main.tileBlockLight;

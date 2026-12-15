@@ -51,6 +51,7 @@ public static class RenderTargetCachePatch
     private static bool _allowBgEmptySkip = true;
     private static bool _allowWallEmptySkip = true;
     private static bool _allowBlackEmptySkip = true;
+    private static bool _hasNoxusBoss;
     private static bool _bgNeedsNonSubworldGuard;
     private static bool _bgNeedsCalamityLayerGuard;
     private static PropertyInfo? _subworldCurrentProp;
@@ -100,6 +101,12 @@ public static class RenderTargetCachePatch
         _getGovernorState = getGovernorState;
         ResetTransientState();
         DetectExternalTargetDrawHooks();
+        _hasNoxusBoss = Terraria.ModLoader.ModLoader.HasMod("NoxusBoss");
+        if (_hasNoxusBoss)
+        {
+            _allowBgEmptySkip = false;
+            _allowBlackEmptySkip = false;
+        }
 
         try
         {
@@ -397,7 +404,7 @@ public static class RenderTargetCachePatch
 
         int savedRenderCount = -1;
         bool parked = false;
-        if (Main.renderCount is >= 0 and <= 3)
+        if (Main.renderCount is >= 0 and <= 3 && !_hasNoxusBoss)
         {
             bool approachingEdge = _hasBuiltWorldTargets && !Main.gamePaused &&
                 (IsApproachingEdge(Main.screenPosition, Main.sceneTilePos, Main.offScreenRange) ||
@@ -865,6 +872,7 @@ public static class RenderTargetCachePatch
         _allowBgEmptySkip = true;
         _allowWallEmptySkip = true;
         _allowBlackEmptySkip = true;
+        _hasNoxusBoss = false;
         _bgNeedsNonSubworldGuard = false;
         _bgNeedsCalamityLayerGuard = false;
         _subworldCurrentProp = null;

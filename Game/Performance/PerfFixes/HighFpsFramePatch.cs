@@ -115,7 +115,8 @@ internal static class HighFpsFramePatch
                 InstallBlurAhead(created);
             }
 
-            if (config.SplitTicks)
+            bool allowSplitTicks = !string.Equals(capEnv, "60", StringComparison.Ordinal);
+            if (config.SplitTicks && allowSplitTicks)
             {
                 InstallTickSplit(created);
             }

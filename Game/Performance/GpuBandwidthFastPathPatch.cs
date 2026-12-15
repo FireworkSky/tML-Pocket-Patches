@@ -129,8 +129,9 @@ internal static class GpuBandwidthFastPathPatch
         var order = new DetourConfig("app.com.tmlpocket.perf.gpubandwidth", priority: 902);
 
         bool mapOk = TryInstallDrawToMapCoalesce(created, order);
-        bool filterOk = TryInstallFilterBypass(created, order);
-        int gdHooks = InstallGraphicsDeviceFastPaths(created, order);
+        bool hasNoxus = Terraria.ModLoader.ModLoader.HasMod("NoxusBoss");
+        bool filterOk = !hasNoxus && TryInstallFilterBypass(created, order);
+        int gdHooks = hasNoxus ? 0 : InstallGraphicsDeviceFastPaths(created, order);
         bool tbSortOk = TryInstallTileBatchSortSkip(created, order);
 
         if (created.Count > 0)

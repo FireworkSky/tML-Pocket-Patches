@@ -194,7 +194,7 @@ internal static class SimulationAndWorldFastPathPatch
         var order = new DetourConfig("app.com.tmlpocket.perf.simworld", priority: 896);
 
         bool itemCombineOk = TryInstallItemCombineThrottle(created, order);
-        int shaderParamHooks = InstallShaderParamCaches(created, order);
+        int shaderParamHooks = Terraria.ModLoader.ModLoader.HasMod("NoxusBoss") ? 0 : InstallShaderParamCaches(created, order);
         bool chestOk = TryInstallChestActiveTracking(created, order);
         bool netCompressOk = TryInstallFastTileCompress(created, order);
         bool plateOk = TryInstallPressurePlateFast(created, order);

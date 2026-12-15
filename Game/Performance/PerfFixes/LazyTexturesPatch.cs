@@ -65,7 +65,6 @@ internal static class LazyTexturesPatch
         (typeof(ModTile), "SetupContent"),
         (typeof(ModWall), "SetupContent"),
         (typeof(ModBuff), "SetupContent"),
-        (typeof(BackgroundTextureLoader), "ResizeArrays"),
         (typeof(GoreLoader), "ResizeAndFillArrays"),
         (typeof(EquipLoader), "ResizeAndFillArrays"),
     };
@@ -248,7 +247,7 @@ internal static class LazyTexturesPatch
 
             foreach (Mod mod in mods)
             {
-                if (mod.Code is null)
+                if (mod.Code is null || mod.Name is "NoxusBoss" or "Luminance")
                 {
                     continue;
                 }
@@ -558,6 +557,11 @@ internal static class LazyTexturesPatch
 
     private static Asset<Texture2D>? TryDefer(Mod mod, string subName)
     {
+        if (mod.Name is "NoxusBoss" or "Luminance")
+        {
+            return null;
+        }
+
         Asset<Texture2D> asset = mod.Assets.Request<Texture2D>(subName, AssetRequestMode.DoNotLoad);
         if (asset.State != AssetState.NotLoaded)
         {

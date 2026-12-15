@@ -82,6 +82,11 @@ internal static class NoxusBossPerfPatch
             return created;
         }
 
+        if (ModLoader.HasMod("NoxusBoss"))
+        {
+            return created;
+        }
+
         if (!ModLoader.TryGetMod("NoxusBoss", out Mod? noxusMod) || noxusMod?.Code is null)
         {
             return created;

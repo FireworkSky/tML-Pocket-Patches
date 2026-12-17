@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -53,16 +54,12 @@ internal static class AssetMemoryPatch
 
     // ---- HookMemory ----
     private static readonly object HookMemGate = new();
-    private static FieldInfo? _hmSourceField;
+    // UpdateEndOfChain runs under MonoMod's per-method lock, including on other threads.
+    private static readonly ConcurrentDictionary<object, MethodBase> TrimmedClones = new(ReferenceEqualityComparer.Instance);
     private static FieldInfo? _hmCloneIlField;
-    private static FieldInfo? _hmNoConfigField;
-    private static FieldInfo? _hmGraphField;
-    private static FieldInfo? _hmGraphHeadField;
     private static FieldInfo? _hmRootField;
     private static FieldInfo? _hmRootCloneIlField;
-    private static IDictionary? _hmStates;
     private static ILHook? _hmRebuildHook;
-    private static int _hmDropped;
 
     private sealed class PooledXnbStream : MemoryStream
     {
@@ -121,12 +118,6 @@ internal static class AssetMemoryPatch
         }
     }
 
-    internal static void BeforeModUnload()
-    {
-        GiveBackHookMemory();
-        DisposeHookMemoryRebuildHook();
-    }
-
     internal static void AfterModUnload(PerfConfig config)
     {
         TrimXnbPool();
@@ -138,8 +129,7 @@ internal static class AssetMemoryPatch
 
     internal static void Shutdown()
     {
-        GiveBackHookMemory();
-        DisposeHookMemoryRebuildHook();
+        BeforeModUnload();
         TrimXnbPool();
     }
 
@@ -681,17 +671,14 @@ internal static class AssetMemoryPatch
                 Type? stateType = managerType?.GetNestedType("ManagedDetourState", AnyFlags);
                 Type? rootType = managerType?.GetNestedType("RootManagedChainNode", AnyFlags);
                 MethodInfo? update = stateType?.GetMethod("UpdateEndOfChain", AnyFlags);
-                _hmStates = managerType?.GetField("detourStates", AnyFlags)?.GetValue(null) as IDictionary;
-                _hmSourceField = stateType?.GetField("Source", AnyFlags);
+                var states = managerType?.GetField("detourStates", AnyFlags)?.GetValue(null) as IDictionary;
+                FieldInfo? sourceField = stateType?.GetField("Source", AnyFlags);
                 _hmCloneIlField = stateType?.GetField("SourceCloneIl", AnyFlags);
-                _hmNoConfigField = stateType?.GetField("noConfigIlhooks", AnyFlags);
-                _hmGraphField = stateType?.GetField("ilhookGraph", AnyFlags);
-                _hmGraphHeadField = _hmGraphField?.FieldType.GetField("ListHead", AnyFlags);
                 _hmRootField = stateType?.GetField("detourList", AnyFlags);
                 _hmRootCloneIlField = rootType?.GetField("sourceCloneIl", AnyFlags);
 
-                if (update is null || _hmStates is null || _hmSourceField is null || _hmCloneIlField is null ||
-                    _hmNoConfigField is null || _hmGraphHeadField is null || _hmRootField is null || _hmRootCloneIlField is null)
+                if (update is null || states is null || sourceField is null || _hmCloneIlField is null ||
+                    _hmRootField is null || _hmRootCloneIlField is null)
                 {
                     return;
                 }
@@ -707,7 +694,7 @@ internal static class AssetMemoryPatch
                 }
 
                 int droppedNow = 0;
-                foreach (DictionaryEntry entry in _hmStates)
+                foreach (DictionaryEntry entry in states)
                 {
                     object? state = entry.Value;
                     if (state is null)
@@ -715,7 +702,7 @@ internal static class AssetMemoryPatch
                         continue;
                     }
 
-                    if (_hmSourceField.GetValue(state) is not MethodBase source || !CanRebuildFromMetadata(source))
+                    if (sourceField.GetValue(state) is not MethodBase source || !CanRebuildFromMetadata(source))
                     {
                         continue;
                     }
@@ -723,15 +710,15 @@ internal static class AssetMemoryPatch
                     MethodDetourInfo info = DetourManager.GetDetourInfo(source);
                     using (info.WithLock())
                     {
-                        if (_hmCloneIlField.GetValue(state) is not null)
+                        if (_hmCloneIlField.GetValue(state) is DynamicMethodDefinition)
                         {
+                            TrimmedClones[state] = source;
                             _hmCloneIlField.SetValue(state, null);
                             object? chain = _hmRootField.GetValue(state);
                             if (chain is not null)
                             {
                                 _hmRootCloneIlField.SetValue(chain, null);
                             }
-                            _hmDropped++;
                             droppedNow++;
                         }
                     }
@@ -771,100 +758,68 @@ internal static class AssetMemoryPatch
         }
     }
 
-    private static void GiveBackHookMemory()
+    internal static void BeforeModUnload()
     {
         lock (HookMemGate)
         {
-            if (_hmStates is null || _hmDropped == 0)
+            // A persistent Hook (e.g. Main.UpdateAudio) can get its first ILHook on
+            // the next load, after the on-demand rebuild hook has been removed.
+            foreach (var (state, source) in TrimmedClones)
             {
-                return;
-            }
-
-            try
-            {
-                foreach (DictionaryEntry entry in _hmStates)
+                try
                 {
-                    if (entry.Value is null || _hmSourceField?.GetValue(entry.Value) is not MethodBase source)
-                    {
-                        continue;
-                    }
-
                     MethodDetourInfo info = DetourManager.GetDetourInfo(source);
                     using (info.WithLock())
                     {
-                        EnsureHookClone(entry.Value);
+                        EnsureHookClone(state);
                     }
                 }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[MobilePerfMemory] HookMemory restore failed for {source}: {ex.Message}");
+                }
             }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[MobilePerfMemory] HookMemory restore failed: {ex.Message}");
-            }
-            finally
-            {
-                _hmDropped = 0;
-            }
-        }
-    }
 
-    private static void DisposeHookMemoryRebuildHook()
-    {
-        lock (HookMemGate)
-        {
             try
             {
                 _hmRebuildHook?.Dispose();
             }
-            catch
+            catch (Exception ex)
             {
+                Console.WriteLine($"[MobilePerfMemory] HookMemory cleanup failed: {ex.Message}");
             }
             finally
             {
                 _hmRebuildHook = null;
-                _hmStates = null;
-                _hmDropped = 0;
+                TrimmedClones.Clear();
             }
         }
     }
 
     public static void EnsureHookClone(object state)
     {
+        if (!TrimmedClones.TryGetValue(state, out MethodBase? source))
+        {
+            return;
+        }
+
         try
         {
-            if (_hmRootField is null || _hmCloneIlField is null || _hmRootCloneIlField is null ||
-                _hmNoConfigField is null || _hmGraphField is null || _hmGraphHeadField is null || _hmSourceField is null)
-            {
-                return;
-            }
-
             object? chain = _hmRootField.GetValue(state);
-            DynamicMethodDefinition? copy = (_hmCloneIlField.GetValue(state) as DynamicMethodDefinition)
-                ?? (chain is null ? null : _hmRootCloneIlField.GetValue(chain) as DynamicMethodDefinition);
-            if (copy is null)
-            {
-                bool hasNoConfig = _hmNoConfigField.GetValue(state) is ICollection list && list.Count > 0;
-                bool hasGraph = _hmGraphHeadField.GetValue(_hmGraphField.GetValue(state)) is not null;
-                if (!hasNoConfig && !hasGraph)
-                {
-                    return;
-                }
-
-                if (_hmSourceField.GetValue(state) is not MethodBase source)
-                {
-                    return;
-                }
-
-                copy = new DynamicMethodDefinition(source);
-            }
+            DynamicMethodDefinition copy = (_hmCloneIlField.GetValue(state) as DynamicMethodDefinition)
+                ?? (chain is null ? null : _hmRootCloneIlField.GetValue(chain) as DynamicMethodDefinition)
+                ?? new DynamicMethodDefinition(source);
 
             _hmCloneIlField.SetValue(state, copy);
             if (chain is not null && _hmRootCloneIlField.GetValue(chain) is null)
             {
                 _hmRootCloneIlField.SetValue(chain, copy);
             }
+            TrimmedClones.TryRemove(state, out _);
         }
-        catch
+        catch (Exception ex)
         {
+            Console.WriteLine($"[MobilePerfMemory] HookMemory rebuild failed for {source}: {ex.Message}");
         }
     }
 

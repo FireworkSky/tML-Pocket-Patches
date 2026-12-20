@@ -43,25 +43,19 @@ public sealed partial class MobileExternalUiSystem
 			if (Main.gameMenu || MobileJoystickConfig.Instance?.EnableMobileControls != true || Native.IsEmpty
 				|| ExternalUiLayoutRegistry.Layout(id) is not { } layout || DrawScale <= 0) return LegacyUiTransform.Identity;
 			var screen = new Vector2(PlayerInput.RealScreenWidth, PlayerInput.RealScreenHeight);
-			float scale = Math.Clamp(layout.Scale, .5f, 2f);
-			Vector2 half = Vector2.Min(screen, Native.Size() * scale) * .5f;
-			var center = Vector2.Clamp(new Vector2(layout.CenterX, layout.CenterY) * screen, half, screen - half);
-			Vector2 originalCenter = Native.Location.ToVector2() + Native.Size() * .5f;
-			return new(scale, (center - originalCenter * scale) / DrawScale);
+			var placement = ExternalUiTransform.ForLayout(layout, Native, screen);
+			return new(placement.Scale, placement.Offset / DrawScale);
 		}
 
 		internal Rectangle Bounds()
 		{
-			var transform = Transform();
-			var corner = Native.Location.ToVector2() * transform.Scale + transform.Offset * DrawScale;
-			return ScreenBounds(corner.X, corner.Y, Native.Width * transform.Scale, Native.Height * transform.Scale, 1f);
+			return Transform().Placement.InPixels(DrawScale).Bounds(Native);
 		}
 	}
 
 	private static Rectangle SilkyScreenBounds(Vector4 box, LegacyUiTransform transform)
 	{
-		var position = transform.Place(new Vector2(box.X, box.Y));
-		return ScreenBounds(position.X, position.Y, box.Z * transform.Scale, box.W * transform.Scale, MobileUiScale.EffectiveModScale);
+		return transform.Placement.Bounds(new Vector2(box.X, box.Y), new Vector2(box.Z, box.W), MobileUiScale.EffectiveModScale);
 	}
 
 	private static SilkyPlacement ObserveSilkyLayout(object ui, object root, string owner, string layer, Rectangle screen)
@@ -109,8 +103,7 @@ public sealed partial class MobileExternalUiSystem
 
 	private static Vector2 SilkyLocalPoint(object ui, Vector2 point)
 	{
-		var transform = SilkyTransform(ui);
-		return (point - transform.Offset) / transform.Scale;
+		return SilkyTransform(ui).Placement.Inverse(point);
 	}
 
 	private static void RememberSilkyMatrix(object ui, Matrix matrix)
@@ -128,9 +121,13 @@ public sealed partial class MobileExternalUiSystem
 
 	private static Vector2 SilkyScreenPoint(object ui, Vector2 screen)
 	{
-		var point = silkyCoordinates.TryGetValue(ui, out var coords)
-			? Vector2.Transform(screen, coords.Inverse) : screen / MobileUiScale.EffectiveModScale;
-		return SilkyLocalPoint(ui, point);
+		// The placement is composed after the framework's own draw matrix.
+		// Undo it first, including for a matrix with a translated origin.
+		float pixels = silkyByUi.TryGetValue(ui, out var panel) && panel.DrawScale > 0f
+			? panel.DrawScale : MobileUiScale.EffectiveModScale;
+		var native = SilkyTransform(ui).Placement.InPixels(pixels).Inverse(screen);
+		return silkyCoordinates.TryGetValue(ui, out var coords)
+			? Vector2.Transform(native, coords.Inverse) : native / pixels;
 	}
 
 	private static Vector2 SilkyEventPoint(Vector2 position, object source)
@@ -218,8 +215,7 @@ public sealed partial class MobileExternalUiSystem
 				c.Emit(OpCodes.Ldarg_0);
 				c.EmitDelegate<Func<Matrix, object, Matrix>>((matrix, body) => {
 					var t = SilkyTransform(silkyViewUi(body));
-					return matrix * Matrix.CreateScale(t.Scale, t.Scale, 1f)
-						* Matrix.CreateTranslation(t.Offset.X * MobileUiScale.EffectiveModScale, t.Offset.Y * MobileUiScale.EffectiveModScale, 0f);
+					return matrix * t.Placement.InPixels(MobileUiScale.EffectiveModScale).Matrix;
 				});
 			}));
 			// HitTest's argument and UIMouseEvent's captured point are independent of Main.mouseX/Y.
@@ -294,10 +290,10 @@ public sealed partial class MobileExternalUiSystem
 		}
 		var t = SilkyTransform(ui);
 		if (t == LegacyUiTransform.Identity) return;
-		Main.mouseX = (int)MathF.Round((Main.mouseX - t.Offset.X) / t.Scale);
-		Main.mouseY = (int)MathF.Round((Main.mouseY - t.Offset.Y) / t.Scale);
-		Main.lastMouseX = (int)MathF.Round((Main.lastMouseX - t.Offset.X) / t.Scale);
-		Main.lastMouseY = (int)MathF.Round((Main.lastMouseY - t.Offset.Y) / t.Scale);
+		var now = t.Placement.Inverse(new Vector2(Main.mouseX, Main.mouseY));
+		var priorPoint = t.Placement.Inverse(new Vector2(Main.lastMouseX, Main.lastMouseY));
+		Main.mouseX = (int)now.X; Main.mouseY = (int)now.Y;
+		Main.lastMouseX = (int)priorPoint.X; Main.lastMouseY = (int)priorPoint.Y;
 	}
 
 	private static void UpdateSilkyManager<T>(Action<T, GameTime> next, T manager, GameTime time) where T : class

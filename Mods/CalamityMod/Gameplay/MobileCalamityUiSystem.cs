@@ -6,7 +6,6 @@ using System.Reflection;
 using System.Reflection.Emit;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
-using Microsoft.Xna.Framework.Input.Touch;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.GameInput;
@@ -172,11 +171,9 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 			RegisterOmnidirectionalDash(calamity.Code);
 			RegisterGodSlayerDash(calamity.Code);
 		}
-		RegisterCharger(calamity);
 		RegisterSummonLayout(calamity);
 		RegisterEnchantLayout(calamity);
 		RegisterDifficultyLayout(calamity.Code);
-		RegisterWorldUis(calamity);
 		configType = calamity.Code.GetType("CalamityMod.CalamityClientConfig");
 		config = configType?.GetProperty("Instance", Flags)?.GetValue(null) ?? configType?.GetField("Instance", Flags)?.GetValue(null);
 		if (config == null || configType.GetProperty("MeterPosLock") == null) { config = null; return; }
@@ -429,7 +426,7 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		if (finger >= 0) {
 			foreach (var contact in contacts) if (contact.Id == finger) {
 				contactThisFrame = finger;
-				if (contact.State != TouchLocationState.Invalid && contact.Position != lastPosition) {
+				if (contact.State != TouchPhase.Invalid && contact.Position != lastPosition) {
 					Vector2 half = Bounds(captured).Size() / 2;
 					Vector2 position = Vector2.Clamp(contact.Position - offset, half, new Vector2(PlayerInput.RealScreenWidth, PlayerInput.RealScreenHeight) - half);
 					SetCenter(captured, position);
@@ -443,7 +440,7 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 			Reset();
 		}
 		foreach (var contact in contacts) {
-			if (contact.Id < 0 || MobileJoystickInput.ButtonOwnsContact(contact.Id) || contact.State != TouchLocationState.Pressed || MobileInventorySystem.BlocksControl(contact.Position)) continue;
+			if (contact.Id < 0 || MobileJoystickInput.ButtonOwnsContact(contact.Id) || contact.State != TouchPhase.Pressed || MobileInventorySystem.BlocksControl(contact.Position)) continue;
 			foreach (Meter meter in meters) {
 				if (!meter.Visible()) continue;
 				Rectangle bounds = Bounds(meter);

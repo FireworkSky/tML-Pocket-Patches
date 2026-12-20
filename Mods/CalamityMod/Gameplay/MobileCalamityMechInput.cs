@@ -1,7 +1,6 @@
 using MobileLauncher.Patches;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
-using Microsoft.Xna.Framework.Input.Touch;
 using Terraria;
 using Terraria.ModLoader;
 
@@ -31,7 +30,6 @@ public sealed class MobileCalamityMechInput : MobileSystem
 	{
 		if (Main.dedServ || !ModLoader.HasMod("CalamityMod")) return;
 		MobileJoystickInput.InputReset += Reset;
-		MobileJoystickInput.ReadModContacts += HandleContacts;
 		MobileWorldInteraction.InteractOnPressOnly.Add(HasActiveMech);
 		if (ModContent.TryFind("CalamityMod", "GiantIbanRobotOfDoom", out ModProjectile mech)) mechType = mech.Type;
 		if (ModContent.TryFind("CalamityMod", "AndromedaUI_Background", out ModProjectile panel))
@@ -43,7 +41,6 @@ public sealed class MobileCalamityMechInput : MobileSystem
 	public override void Unload()
 	{
 		MobileJoystickInput.InputReset -= Reset;
-		MobileJoystickInput.ReadModContacts -= HandleContacts;
 		MobileWorldInteraction.InteractOnPressOnly.Remove(HasActiveMech);
 		SyncDrawHook(false);
 		Reset();
@@ -88,7 +85,7 @@ public sealed class MobileCalamityMechInput : MobileSystem
 
 		for (int index = 0; index < contacts.Count; index++) {
 			MobileTouchContact touch = contacts[index];
-			if (touch.Id < 0 || MobileJoystickInput.ButtonOwnsContact(touch.Id) || touch.State != TouchLocationState.Pressed) continue;
+			if (touch.Id < 0 || MobileJoystickInput.ButtonOwnsContact(touch.Id) || touch.State != TouchPhase.Pressed) continue;
 			Vector2 world = MobileWorldInteraction.ToWorld(touch.Position);
 			foreach (Projectile panel in Main.ActiveProjectiles) {
 				if (!IsLocalPanel(panel)) continue;

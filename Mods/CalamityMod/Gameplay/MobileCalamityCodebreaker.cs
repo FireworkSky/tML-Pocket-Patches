@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System;
 using System.Reflection;
 using Microsoft.Xna.Framework;
@@ -88,7 +89,7 @@ public sealed partial class MobileCalamityUiSystem
 		for (int i = 0; i < contacts.Count; i++) {
 			var contact = contacts[i];
 			if (contact.Id < 0 || MobileJoystickInput.ButtonOwnsContact(contact.Id)
-				|| contact.State != Microsoft.Xna.Framework.Input.Touch.TouchLocationState.Pressed) continue;
+				|| contact.State != TouchPhase.Pressed) continue;
 			if (!monitor.Contains(contact.Position.ToPoint())) continue;
 			cbScrollFinger = contact.Id;
 			cbScrollStartY = cbScrollLastY = contact.Position.Y;

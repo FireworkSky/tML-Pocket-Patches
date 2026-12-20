@@ -1,15 +1,11 @@
 using System;
 using System.Reflection;
-using System.Reflection.Emit;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Diagnostics;
 using System.Threading;
 using MobileLauncher.Bootstrap.Compatibility;
 using MonoMod.RuntimeDetour;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Input;
-using Microsoft.Xna.Framework.Input.Touch;
 using Microsoft.Xna.Framework.Graphics;
 using Terraria;
 using Terraria.GameInput;
@@ -17,14 +13,11 @@ using Terraria.GameInput;
 namespace MobileLauncher.Patches.Touch;
 
 /// <summary>
-/// Feeds FNA's native touch state into Terraria's existing cursor input path.
-/// SDL touch-to-mouse synthesis stays disabled, so this is the only touch input
-/// adapter for tModLoader.
+/// Publishes the SDL gesture sample as a single game mouse, alongside the
+/// independent Android hardware mouse and Terraria's controller navigation.
 /// </summary>
 internal static class TouchInputPatch
 {
-    private const int NO_FINGER = -1;
-
     private delegate void OnIsMouseVisibleChangedOrig(bool visible);
     private delegate void OnIsMouseVisibleChangedHook(OnIsMouseVisibleChangedOrig orig, bool visible);
     private delegate MouseState MouseGetStateOrig();
@@ -34,7 +27,6 @@ internal static class TouchInputPatch
     private delegate void DrawCursorSingleOrig(SpriteBatch sb, Color color, float rot, float scale, Vector2 manualPosition, int cursorSlot, int specialMode);
     private delegate void DrawCursorSingleHook(DrawCursorSingleOrig orig, SpriteBatch sb, Color color, float rot, float scale, Vector2 manualPosition, int cursorSlot, int specialMode);
 
-    private static int _primaryFingerId = NO_FINGER;
     private static Vector2 _lastPosition;
     private static bool _touchPressed;
     private static bool _touchInputActive;
@@ -50,47 +42,22 @@ internal static class TouchInputPatch
     private static bool _usingHardwareMouse;
     private static long _hardwareMouseSeq;
     private static bool _hasNativeMouse;
-    private static long _nextIdleMousePollMs;
     private static int _lastNativeMouseX, _lastNativeMouseY, _lastNativeScrollWheel;
     [ThreadStatic] private static bool _samplingNativeMouse;
-    private static long _activeTouchDevice;
-    private static TouchLocation[] _touches = Array.Empty<TouchLocation>();
-    private static TouchLocation[] _previousTouches = Array.Empty<TouchLocation>();
-    private static readonly FieldInfo _touchDeviceExists = typeof(TouchPanel).GetField(
-        "TouchDeviceExists", BindingFlags.Static | BindingFlags.NonPublic)
-        ?? throw new MissingFieldException("FNA TouchPanel.TouchDeviceExists not found");
-    private static readonly Action<bool> _setTouchDeviceExists = CreateStaticFieldSetter<bool>(_touchDeviceExists);
-    private static long _pollCount, _mouseInputCalls;
-    private static long _nextPoll;
-    private static long _nextDiagnostic, _nextError;
-    private static int _lastDeviceCount = -1;
-    private static bool _reportedFingers;
+    private static long _mouseInputCalls, _nextError;
     private static bool _lastDiagnosticPressed;
     private static bool _lastFinalPressed;
     private static long _pressedSamples, _releasedSamples, _finalPressedSamples;
-    private static bool _hadTouches;
     private static bool _nativeCursorHidden;
     private static long _nextAppContextRefreshMs;
     private static bool _cachedShowMouseCursor;
-    private static Func<(Vector2 Position, bool Pressed)?>? _cachedTrackpadInput;
+    private static Func<(Vector2 Position, bool Pressed)?>? _cachedSdlInput;
     private static Func<Vector2?>? _cachedMapRightClick;
     private static bool _mapRightDown;
-    private static Func<int?>? _cachedFpsFinger;
-    private static Func<int, bool>? _cachedKeyboardFinger;
-
     public static void Apply(List<IDisposable> hooks, Assembly tModLoaderAssembly)
     {
         const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
-        var platform = typeof(TouchPanel).Assembly.GetType("Microsoft.Xna.Framework.SDL2_FNAPlatform", true)!;
-        _touches = (TouchLocation[])typeof(TouchPanel).GetField("touches", flags)!.GetValue(null)!;
-        _previousTouches = new TouchLocation[_touches.Length];
-        // FrameworkDispatcher and input hooks run every frame (or up to 1 kHz).
-        // Use strongly typed MonoMod hooks to avoid reflection dispatch, object[]
-        // allocations, and MouseState boxing.
-        hooks.Add(new Hook(platform.GetMethod("UpdateTouchPanelState", flags)!,
-            (Action<Action>)PollTouchStateHook));
-        hooks.Add(new Hook(typeof(FrameworkDispatcher).GetMethod("Update", flags)!,
-            (Action<Action>)DispatcherHook));
+        var platform = typeof(Mouse).Assembly.GetType("Microsoft.Xna.Framework.SDL2_FNAPlatform", true)!;
         hooks.Add(new Hook(platform.GetMethod("OnIsMouseVisibleChanged", flags)!,
             (OnIsMouseVisibleChangedHook)OnIsMouseVisibleChangedHookImpl));
         hooks.Add(new Hook(typeof(PlayerInput).GetMethod("MouseInput", flags)!,
@@ -106,29 +73,7 @@ internal static class TouchInputPatch
             }
         }
         AppContext.SetData("MobileLauncher.HardwareMouseSeq", (Func<long>)(() => Volatile.Read(ref _hardwareMouseSeq)));
-        Patcher.Log($"Adapter applied; native contacts -> FNA -> MobileJoystick; capacity={_touches.Length}.");
-    }
-
-    private static Action<T> CreateStaticFieldSetter<T>(FieldInfo field)
-    {
-        try
-        {
-            var dm = new DynamicMethod(
-                $"Set_{field.DeclaringType?.Name}_{field.Name}",
-                typeof(void),
-                new[] { typeof(T) },
-                field.DeclaringType ?? typeof(TouchInputPatch),
-                skipVisibility: true);
-            var il = dm.GetILGenerator();
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Stsfld, field);
-            il.Emit(OpCodes.Ret);
-            return dm.CreateDelegate<Action<T>>();
-        }
-        catch
-        {
-            return value => field.SetValue(null, value);
-        }
+        Patcher.Log("SDL3 finger input active. Gesture and hardware mouse bridge installed.");
     }
 
     private static IDisposable CreateCursorVisibilityHook(MethodInfo method)
@@ -173,10 +118,8 @@ internal static class TouchInputPatch
         }
         _nextAppContextRefreshMs = now + 250;
         _cachedShowMouseCursor = AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var visible) && visible;
-        _cachedTrackpadInput = AppContext.GetData("MobileLauncher.TrackpadInput") as Func<(Vector2 Position, bool Pressed)?>;
+        _cachedSdlInput = AppContext.GetData("MobileLauncher.SdlPointerInput") as Func<(Vector2 Position, bool Pressed)?>;
         _cachedMapRightClick = AppContext.GetData("MobileLauncher.MapRightClick") as Func<Vector2?>;
-        _cachedFpsFinger = AppContext.GetData("MobileLauncher.FpsFinger") as Func<int?>;
-        _cachedKeyboardFinger = AppContext.GetData("MobileLauncher.KeyboardFinger") as Func<int, bool>;
     }
 
     private static bool ShouldShowMouseCursor()
@@ -243,140 +186,6 @@ internal static class TouchInputPatch
         if (ShouldShowMouseCursor()) orig(sb, color, rot, scale, manualPosition, cursorSlot, specialMode);
     }
 
-    private static void PollTouchStateHook(Action original) => UpdateTouchPanelStatePrefix();
-
-    private static void DispatcherHook(Action original)
-    {
-        FrameworkDispatcherUpdatePrefix();
-        original();
-    }
-
-    private static bool UpdateTouchPanelStatePrefix()
-    {
-        // FNA's wait loop may call this hundreds of thousands of times per second.
-        // Poll at most 1 kHz; MobileJoystick separately preserves SDL press/release edges.
-        long now = Stopwatch.GetTimestamp();
-        if (now < _nextPoll) return false;
-        _nextPoll = now + Math.Max(1, Stopwatch.Frequency / 1000);
-        try
-        {
-            PollTouchState();
-        }
-        catch (Exception ex)
-        {
-            Array.Clear(_touches, 0, _touches.Length);
-            ResetTouchState();
-            ReportError("Native touch state polling failed", ex);
-        }
-        return false;
-    }
-
-    // FNA otherwise skips TouchPanel.Update until a device is detected at game
-    // creation or a FINGERDOWN is dispatched. Keep its normal update path (and
-    // mod hooks) running, including devices first discovered after startup.
-    public static void FrameworkDispatcherUpdatePrefix()
-    {
-        _setTouchDeviceExists(true);
-    }
-
-    private static void PollTouchState()
-    {
-        _pollCount++;
-        long device = GetActiveTouchDevice(out int deviceCount);
-        int count = device == 0 ? 0 : Math.Max(0, Math.Min(SDL2.SDL.SDL_GetNumTouchFingers(device), _touches.Length));
-        ReportPolling(device, count, deviceCount);
-        if (count == 0 && !_hadTouches)
-        {
-            return;
-        }
-
-        Array.Copy(_touches, _previousTouches, _touches.Length);
-        Array.Clear(_touches, 0, _touches.Length);
-        int written = 0;
-        for (int i = 0; i < count; i++)
-        {
-            var pointer = SDL2.SDL.SDL_GetTouchFinger(device, i);
-            if (pointer == IntPtr.Zero) continue;
-            SDL2.SDL.SDL_Finger finger;
-            unsafe
-            {
-                finger = Unsafe.ReadUnaligned<SDL2.SDL.SDL_Finger>((void*)pointer);
-            }
-            int id = (int)finger.id;
-            var position = new Vector2(
-                (float)Math.Round(finger.x * TouchPanel.DisplayWidth),
-                (float)Math.Round(finger.y * TouchPanel.DisplayHeight));
-            var previous = default(TouchLocation);
-            foreach (var touch in _previousTouches)
-            {
-                if (touch.Id == id && (touch.State == TouchLocationState.Pressed || touch.State == TouchLocationState.Moved))
-                {
-                    previous = touch;
-                    break;
-                }
-            }
-            // SDL compacts its finger list on release; only the ID is stable.
-            _touches[written++] = previous.State == TouchLocationState.Invalid
-                ? new TouchLocation(id, TouchLocationState.Pressed, position)
-                : new TouchLocation(id, TouchLocationState.Moved, position, previous.State, previous.Position);
-        }
-
-        int activeCount = written;
-        foreach (var previous in _previousTouches)
-        {
-            if (written == _touches.Length) break;
-            if (previous.State != TouchLocationState.Pressed && previous.State != TouchLocationState.Moved) continue;
-            bool stillDown = false;
-            for (int i = 0; i < activeCount; i++)
-            {
-                if (_touches[i].Id == previous.Id)
-                {
-                    stillDown = true;
-                    break;
-                }
-            }
-            if (!stillDown)
-                _touches[written++] = new TouchLocation(previous.Id, TouchLocationState.Released, previous.Position, previous.State, previous.Position);
-        }
-        _hadTouches = written > 0;
-        if (Patcher.ShouldTrace("fna-touch"))
-        {
-            bool edge = false;
-            for (int i = 0; i < written; i++)
-                edge |= _touches[i].State == TouchLocationState.Pressed || _touches[i].State == TouchLocationState.Released;
-            string contacts = "";
-            for (int i = 0; i < written; i++)
-                contacts += $" {_touches[i].Id}:{_touches[i].State}@{_touches[i].Position}";
-            Patcher.TraceMessage(
-                "fna-touch",
-                $"polls={_pollCount}, device={device}, active={activeCount}, written={written}, " +
-                $"display={TouchPanel.DisplayWidth}x{TouchPanel.DisplayHeight}, contacts=[{contacts.Trim()}]",
-                edge);
-        }
-    }
-
-    private static long GetActiveTouchDevice(out int deviceCount)
-    {
-        if (_activeTouchDevice != 0 && SDL2.SDL.SDL_GetNumTouchFingers(_activeTouchDevice) > 0)
-        {
-            deviceCount = -1;
-            return _activeTouchDevice;
-        }
-        deviceCount = SDL2.SDL.SDL_GetNumTouchDevices();
-        for (int i = 0; i < deviceCount; i++)
-        {
-            long device = SDL2.SDL.SDL_GetTouchDevice(i);
-            // SDL_MOUSE_TOUCHID (-1) represents mouse-to-touch synthesis.
-            if (device != 0 && device != -1 && SDL2.SDL.SDL_GetNumTouchFingers(device) > 0)
-            {
-                _activeTouchDevice = device;
-                return device;
-            }
-        }
-        _activeTouchDevice = 0;
-        return 0;
-    }
-
     public static bool PlayerInputMouseInputPrefix()
     {
         try
@@ -385,17 +194,21 @@ internal static class TouchInputPatch
             if (_mouseInputCalls == 1) Patcher.Log("Terraria input hook running.");
 
             RefreshAppContextCacheIfNeeded();
-            var trackpad = _cachedTrackpadInput;
-            var pointer = trackpad?.Invoke();
+            var pointer = _cachedSdlInput?.Invoke();
             // FNA may have consumed a wheel event even while a finger owns the cursor.
             MouseState nativeMouse = ReadNativeMouseState();
             PlayerInput.ScrollWheelValue += nativeMouse.ScrollWheelValue;
+            // Keep the native baseline current during surface-mouse and touch ownership.
+            // Otherwise switching back to touch replays the last hardware movement.
+            bool nativeChanged = _hasNativeMouse && (nativeMouse.X != _lastNativeMouseX
+                || nativeMouse.Y != _lastNativeMouseY || nativeMouse.ScrollWheelValue != _lastNativeScrollWheel);
+            _lastNativeMouseX = nativeMouse.X;
+            _lastNativeMouseY = nativeMouse.Y;
+            _lastNativeScrollWheel = nativeMouse.ScrollWheelValue;
+            _hasNativeMouse = true;
             var mapClick = _cachedMapRightClick?.Invoke();
             _mapRightDown = mapClick.HasValue;
-            if (mapClick is Vector2 screen) {
-                var scale = PlayerInput.RawMouseScale;
-                pointer = (new Vector2(screen.X / scale.X, screen.Y / scale.Y), false);
-            }
+            if (mapClick is Vector2 screen) pointer = (screen, false);
             int status = 0, buttons = 0;
             float x = 0, y = 0;
             if (_hasSurfaceMouseBridge)
@@ -414,13 +227,11 @@ internal static class TouchInputPatch
                 _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
                 _usingHardwareMouse = true;
                 _touchInputActive = _touchPressed = _mapRightDown = false;
-                _primaryFingerId = NO_FINGER;
                 pointer = null;
                 if (status == 2) Interlocked.Increment(ref _hardwareMouseSeq);
             }
             else if (pointer is { } sample)
             {
-                _primaryFingerId = NO_FINGER;
                 _lastPosition = sample.Position;
                 _touchPressed = sample.Pressed;
                 _touchInputActive = true;
@@ -428,51 +239,25 @@ internal static class TouchInputPatch
             }
             else
             {
-                _touchInputActive = TryReadTouch(out _, out _);
-                if (_touchInputActive)
+                _touchInputActive = _touchPressed = false;
+                bool hwAnyButton = nativeMouse.LeftButton == ButtonState.Pressed
+                    || nativeMouse.RightButton == ButtonState.Pressed
+                    || nativeMouse.MiddleButton == ButtonState.Pressed
+                    || nativeMouse.XButton1 == ButtonState.Pressed
+                    || nativeMouse.XButton2 == ButtonState.Pressed;
+                if (hwAnyButton || nativeChanged)
+                {
+                    _usingHardwareMouse = true;
+                    Interlocked.Increment(ref _hardwareMouseSeq);
+                    _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
+                }
+                else if (PlayerInput.UsingGamepad)
                 {
                     _usingHardwareMouse = false;
                 }
-                else
+                else if (_usingHardwareMouse)
                 {
-                    long nowMs = Environment.TickCount64;
-                    bool shouldPollMouse = _usingHardwareMouse || !_hasNativeMouse || nowMs >= _nextIdleMousePollMs;
-                    bool hwAnyButton = false;
-                    bool hwMoved = false;
-                    bool hwScrolled = false;
-                    if (shouldPollMouse)
-                    {
-                        if (!_usingHardwareMouse)
-                        {
-                            _nextIdleMousePollMs = nowMs + 100;
-                        }
-                        hwAnyButton = nativeMouse.LeftButton == ButtonState.Pressed
-                            || nativeMouse.RightButton == ButtonState.Pressed
-                            || nativeMouse.MiddleButton == ButtonState.Pressed
-                            || nativeMouse.XButton1 == ButtonState.Pressed
-                            || nativeMouse.XButton2 == ButtonState.Pressed;
-                        hwMoved = _hasNativeMouse && (nativeMouse.X != _lastNativeMouseX || nativeMouse.Y != _lastNativeMouseY);
-                        hwScrolled = _hasNativeMouse && nativeMouse.ScrollWheelValue != _lastNativeScrollWheel;
-                        _lastNativeMouseX = nativeMouse.X;
-                        _lastNativeMouseY = nativeMouse.Y;
-                        _lastNativeScrollWheel = nativeMouse.ScrollWheelValue;
-                        _hasNativeMouse = true;
-                    }
-
-                    if (hwAnyButton || hwMoved || hwScrolled)
-                    {
-                        _usingHardwareMouse = true;
-                        Interlocked.Increment(ref _hardwareMouseSeq);
-                        _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
-                    }
-                    else if (PlayerInput.UsingGamepad)
-                    {
-                        _usingHardwareMouse = false;
-                    }
-                    else if (_usingHardwareMouse)
-                    {
-                        _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
-                    }
+                    _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
                 }
             }
             var position = _lastPosition;
@@ -491,7 +276,7 @@ internal static class TouchInputPatch
                 Patcher.TraceMessage(
                     "adapter",
                     $"calls={_mouseInputCalls}, pressSamples={_pressedSamples}, releaseSamples={_releasedSamples}, " +
-                    $"selected={_primaryFingerId}, active={_touchInputActive}, pressed={pressed}, touch={position}, " +
+                    $"active={_touchInputActive}, pressed={pressed}, touch={position}, " +
                     $"surfaceMouse={_surfaceMouse.HasValue}, buttons={buttons}, rawScale={PlayerInput.RawMouseScale}, mouse={PlayerInput.MouseInfo.X},{PlayerInput.MouseInfo.Y}, " +
                     $"keys=[{string.Join(",", PlayerInput.MouseKeys)}], gameActive={Main.instance?.IsActive}, " +
                     $"menu={Main.gameMenu}/{Main.menuMode}, screen={Main.screenWidth}x{Main.screenHeight}",
@@ -545,11 +330,11 @@ internal static class TouchInputPatch
             return;
         }
 
-        // Mirror PlayerInput's primary button even on the touch UP sample. The
-        // Android SDL mouse can still say DOWN while the finger queue says UP.
+        // Give mouse readers the same release edge as PlayerInput.
+        var ratio = PlayerInput.RawMouseScale;
         __result = new MouseState(
-            (int)_lastPosition.X,
-            (int)_lastPosition.Y,
+            (int)MathF.Round(_lastPosition.X / (ratio.X > 0 ? ratio.X : 1)),
+            (int)MathF.Round(_lastPosition.Y / (ratio.Y > 0 ? ratio.Y : 1)),
             __result.ScrollWheelValue,
             blockMenuPress || _mapRightDown ? ButtonState.Released : _touchInputActive
                 ? (_touchPressed ? ButtonState.Pressed : ButtonState.Released) : __result.LeftButton,
@@ -583,63 +368,6 @@ internal static class TouchInputPatch
         return false;
     }
 
-    private static bool TryReadTouch(out Vector2 position, out bool pressed)
-    {
-        var touches = TouchPanel.GetState();
-        int? hudFinger = _cachedFpsFinger?.Invoke();
-        var keyboardFinger = _cachedKeyboardFinger;
-        TouchLocation selected = default;
-        var found = false;
-
-        if (_primaryFingerId != NO_FINGER)
-        {
-            foreach (var touch in touches)
-            {
-                if (touch.Id == _primaryFingerId && touch.Id != hudFinger && keyboardFinger?.Invoke(touch.Id) != true)
-                {
-                    selected = touch;
-                    found = true;
-                    break;
-                }
-            }
-        }
-
-        if (!found)
-        {
-            foreach (var touch in touches)
-            {
-                if (touch.Id != hudFinger && keyboardFinger?.Invoke(touch.Id) != true && (touch.State == TouchLocationState.Pressed || touch.State == TouchLocationState.Moved))
-                {
-                    selected = touch;
-                    _primaryFingerId = touch.Id;
-                    found = true;
-                    break;
-                }
-            }
-        }
-
-        if (!found)
-        {
-            _primaryFingerId = NO_FINGER;
-            _touchPressed = false;
-            position = _lastPosition;
-            pressed = false;
-            return false;
-        }
-
-        position = selected.Position;
-        pressed = selected.State is TouchLocationState.Pressed or TouchLocationState.Moved;
-        _lastPosition = position;
-        _touchPressed = pressed;
-
-        if (!pressed)
-        {
-            _primaryFingerId = NO_FINGER;
-        }
-
-        return true;
-    }
-
     private static bool MenuPressConsumed()
     {
         // A held press belongs to the menu that received its DOWN. Widgets may
@@ -661,7 +389,6 @@ internal static class TouchInputPatch
             _menuPressHeld = _menuPressConsumed = false;
             _menuPressState = null;
         } else if (!_menuPressHeld && Main.gameMenu && HardwareInputActive() == 0) {
-            // SDL mouse mirroring can also supply a physical mouse sample.
             _menuPressHeld = true;
             _menuPressMode = Main.menuMode;
             _menuPressState = Main.menuMode == 888 ? Main.MenuUI?.CurrentState : null;
@@ -675,7 +402,7 @@ internal static class TouchInputPatch
             PlayerInput.Triggers.Current.UsedMovementKey = false;
             return;
         }
-        var scaledPosition = _surfaceMouse.HasValue ? position : ScaleTouchPosition(position);
+        var scaledPosition = _surfaceMouse.HasValue || !_usingHardwareMouse ? position : ScaleMousePosition(position);
         var scaledX = (int)scaledPosition.X;
         var scaledY = (int)scaledPosition.Y;
         var oldMouse = PlayerInput.MouseInfo;
@@ -745,7 +472,7 @@ internal static class TouchInputPatch
             wheel, Button(1), Button(4), Button(2), Button(8), Button(16));
     }
 
-    private static Vector2 ScaleTouchPosition(Vector2 position)
+    private static Vector2 ScaleMousePosition(Vector2 position)
     {
         return new Vector2(
             position.X * PlayerInput.RawMouseScale.X,
@@ -755,7 +482,6 @@ internal static class TouchInputPatch
 
     private static void ResetTouchState()
     {
-        _primaryFingerId = NO_FINGER;
         _lastPosition = default;
         _surfaceMouse = null;
         _mapRightDown = false;
@@ -766,31 +492,10 @@ internal static class TouchInputPatch
         _usingHardwareMouse = false;
     }
 
-    private static void ReportPolling(long device, int fingers, int knownDeviceCount)
-    {
-        long now = Environment.TickCount64;
-        if (now < _nextDiagnostic && _lastDeviceCount >= 0 && (fingers == 0 || _reportedFingers) && (knownDeviceCount < 0 || knownDeviceCount == _lastDeviceCount))
-        {
-            return;
-        }
-        int devices = knownDeviceCount >= 0 ? knownDeviceCount : SDL2.SDL.SDL_GetNumTouchDevices();
-        if (devices == _lastDeviceCount && now < _nextDiagnostic && (fingers == 0 || _reportedFingers)) return;
-        _lastDeviceCount = devices;
-        _nextDiagnostic = now + 30000;
-        _reportedFingers |= fingers > 0;
-        string deviceList = "";
-        for (int i = 0; i < devices; i++)
-        {
-            long id = SDL2.SDL.SDL_GetTouchDevice(i);
-            deviceList += $" {id}:{SDL2.SDL.SDL_GetNumTouchFingers(id)}";
-        }
-        Patcher.Log($"Runtime: mode=mod, mouseFallback=disabled, polls={_pollCount}, mouseInputCalls={_mouseInputCalls}, devices={devices} [{deviceList.Trim()}], activeDevice={device}, fingers={fingers}, display={TouchPanel.DisplayWidth}x{TouchPanel.DisplayHeight}, adapterActive={_touchInputActive}.");
-    }
-
     internal static void ReportHeartbeat()
     {
         // Read counters only. SDL polling and game state must stay on the game thread.
-        Patcher.Log($"Heartbeat: tick={Environment.TickCount64}, polls={System.Threading.Volatile.Read(ref _pollCount)}, " +
+        Patcher.Log($"Heartbeat: tick={Environment.TickCount64}, " +
             $"mouseInputCalls={System.Threading.Volatile.Read(ref _mouseInputCalls)}, " +
             $"pressSamples={System.Threading.Volatile.Read(ref _pressedSamples)}, " +
             $"releaseSamples={System.Threading.Volatile.Read(ref _releasedSamples)}, " +

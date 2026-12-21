@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using MonoMod.Cil;
@@ -79,8 +81,14 @@ internal static partial class EngineFastPathPatch
     private delegate void LiquidDrawNormalHook(LiquidDrawNormalOrig orig, LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, int waterStyle, float globalAlpha, bool isBackgroundDraw);
     private delegate void LiquidDrawShimmerOrig(LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, bool isBackgroundDraw);
     private delegate void LiquidDrawShimmerHook(LiquidDrawShimmerOrig orig, LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, bool isBackgroundDraw);
+    private delegate void DecompressTileBlockOrig(Stream stream);
+    private delegate void DecompressTileBlockHook(DecompressTileBlockOrig orig, Stream stream);
+    private delegate void SectionTileFrameOrig(int startX, int startY, int endX, int endY);
+    private delegate void SectionTileFrameHook(SectionTileFrameOrig orig, int startX, int startY, int endX, int endY);
+    private delegate void MessageBufferGetDataOrig(MessageBuffer self, int start, int length, out int messageType);
+    private delegate void MessageBufferGetDataHook(MessageBufferGetDataOrig orig, MessageBuffer self, int start, int length, out int messageType);
 
-    private readonly struct MapHeadCacheKey : IEquatable<MapHeadCacheKey>
+    internal readonly struct MapHeadCacheKey : IEquatable<MapHeadCacheKey>
     {
         public readonly int Head;
         public readonly int Hair;
@@ -95,6 +103,10 @@ internal static partial class EngineFastPathPatch
         public readonly float Stealth;
         public readonly uint BorderColor;
         public readonly int Face;
+        public readonly int Beard;
+        public readonly int FaceFlower;
+        public readonly int CBeard;
+        public readonly int CFaceFlower;
         public readonly int FaceHead;
         public readonly int CFace;
         public readonly int CFaceHead;
@@ -119,6 +131,10 @@ internal static partial class EngineFastPathPatch
             Stealth = p.stealth;
             BorderColor = borderColor.PackedValue;
             Face = p.face;
+            Beard = p.beard;
+            FaceFlower = p.faceFlower;
+            CBeard = p.cBeard;
+            CFaceFlower = p.cFaceFlower;
             FaceHead = p.faceHead;
             CFace = p.cFace;
             CFaceHead = p.cFaceHead;
@@ -143,6 +159,10 @@ internal static partial class EngineFastPathPatch
             Stealth == other.Stealth &&
             BorderColor == other.BorderColor &&
             Face == other.Face &&
+            Beard == other.Beard &&
+            FaceFlower == other.FaceFlower &&
+            CBeard == other.CBeard &&
+            CFaceFlower == other.CFaceFlower &&
             FaceHead == other.FaceHead &&
             CFace == other.CFace &&
             CFaceHead == other.CFaceHead &&
@@ -165,6 +185,10 @@ internal static partial class EngineFastPathPatch
             hc.Add(CHead);
             hc.Add(BorderColor);
             hc.Add(Face);
+            hc.Add(Beard);
+            hc.Add(FaceFlower);
+            hc.Add(CBeard);
+            hc.Add(CFaceFlower);
             hc.Add(FaceHead);
             hc.Add(ImmuneAlpha);
             return hc.ToHashCode();
@@ -204,6 +228,8 @@ internal static partial class EngineFastPathPatch
     private static readonly int[] AdjLastTileX = new int[255];
     private static readonly int[] AdjLastTileY = new int[255];
     private static readonly bool[] AdjLastArtisan = new bool[255];
+    private static readonly int[] AdjLastZoneFlags = new int[255];
+    private static readonly int[] AdjLastLiquidEpoch = new int[255];
     private static readonly uint[] AdjLastTick = new uint[255];
     private static readonly int[] AdjLastEpoch = new int[255];
     private static readonly bool[] AdjValid = new bool[255];
@@ -216,18 +242,35 @@ internal static partial class EngineFastPathPatch
     private static bool _sceneLastBossActive;
     private static bool _sceneValid;
 
-    // V6.3: LiquidRenderer dry-viewport + per-type (normal/shimmer) skip
+    // V6.3: LiquidRenderer dry-viewport + per-type (normal/shimmer) skip + same-tick dedup
     private static Func<LiquidRenderer, Delegate?>? _liquidGetWaveFilters;
     private static Action<LiquidRenderer, Rectangle>? _liquidSetDrawArea;
-    private static bool _liquidScanInitialized;
+    private static bool _liquidPrepareHookActive;
+    private static long _liquidPrepareRunCount;
+    internal sealed class LiquidVisibility
+    {
+        internal bool Normal = true;
+        internal bool Shimmer = true;
+        internal bool WasActive = true;
+    }
+    private static readonly ConditionalWeakTable<LiquidRenderer, LiquidVisibility> LiquidStates = new();
+    internal static LiquidVisibility VisibilityFor(LiquidRenderer renderer) => LiquidStates.GetOrCreateValue(renderer);
     private static bool _liquidViewportHasAny = true;
     private static bool _liquidViewportHasNormal = true;
     private static bool _liquidViewportHasShimmer = true;
-    private static bool _liquidWasActive = true;
-    private static bool _liquidDryFastActive;
     private static Rectangle _lastLiquidDrawArea;
     private static uint _lastLiquidScanTick;
+    private static int _lastLiquidScanEpoch;
+    private static int _liquidMutationEpoch;
     private static bool _hasLiquidScanCache;
+    private static LiquidRenderer? _lastPreparedLiquidRenderer;
+    private static Rectangle _lastPreparedLiquidArea;
+    private static uint _lastPreparedLiquidTick;
+    private static int _lastPreparedLiquidEpoch;
+    private static bool _hasPreparedLiquidCache;
+
+    internal static bool LiquidPrepareHookActive => _liquidPrepareHookActive;
+    internal static long LiquidPrepareRunCount => _liquidPrepareRunCount;
 
     // Batch 1 (#63): TimeLogger idle syscall gate
     private static Func<bool>? _getTimeLoggerCurrentlyLogging;
@@ -265,6 +308,36 @@ internal static partial class EngineFastPathPatch
         ResetSceneEffectState();
         ResetLiquidDryState();
         ResetTimeLoggerState();
+    }
+
+    internal static void OnWorldUnload()
+    {
+        ResetNpcState();
+        Array.Clear(MapHeadKeyValid, 0, MapHeadKeyValid.Length);
+        Array.Clear(MapHeadLastRefreshTick, 0, MapHeadLastRefreshTick.Length);
+        _lastMapHeadRenderer = null;
+
+        Array.Clear(AdjValid, 0, AdjValid.Length);
+        Array.Clear(AdjLastTick, 0, AdjLastTick.Length);
+        Array.Clear(AdjLastEpoch, 0, AdjLastEpoch.Length);
+        Array.Clear(AdjLastLiquidEpoch, 0, AdjLastLiquidEpoch.Length);
+        Array.Clear(AdjLastZoneFlags, 0, AdjLastZoneFlags.Length);
+
+        _sceneValid = false;
+
+        LiquidStates.Clear();
+        _liquidViewportHasAny = true;
+        _liquidViewportHasNormal = true;
+        _liquidViewportHasShimmer = true;
+        _hasLiquidScanCache = false;
+        _lastLiquidDrawArea = default;
+        _lastLiquidScanTick = 0;
+        _lastLiquidScanEpoch = 0;
+        _lastPreparedLiquidRenderer = null;
+        _lastPreparedLiquidArea = default;
+        _lastPreparedLiquidTick = 0;
+        _lastPreparedLiquidEpoch = 0;
+        _hasPreparedLiquidCache = false;
     }
 
     // ---- Field/accessor IL emitters ----------------------------------------------------------
@@ -509,7 +582,7 @@ internal static partial class EngineFastPathPatch
     {
         if (Main.gameMenu)
         {
-            _liquidScanInitialized = false;
+            LiquidStates.Clear();
             orig(self!, gameTime);
             return;
         }
@@ -534,20 +607,12 @@ internal static partial class EngineFastPathPatch
             return;
         }
 
-        bool hasAnyLiquid;
-        if (_liquidScanInitialized)
-        {
-            hasAnyLiquid = _liquidViewportHasAny;
-        }
-        else
-        {
-            SceneMetrics metrics = Main.SceneMetrics;
-            hasAnyLiquid =
-                metrics.GetLiquidCount(0) > 0 ||
-                metrics.GetLiquidCount(1) > 0 ||
-                metrics.GetLiquidCount(2) > 0 ||
-                metrics.GetLiquidCount(3) > 0;
-        }
+        SceneMetrics metrics = Main.SceneMetrics;
+        bool hasAnyLiquid =
+            metrics.GetLiquidCount(0) > 0 ||
+            metrics.GetLiquidCount(1) > 0 ||
+            metrics.GetLiquidCount(2) > 0 ||
+            metrics.GetLiquidCount(3) > 0;
 
         Player? localPlayer = Main.LocalPlayer;
         bool playerInLiquid = localPlayer is not null && (localPlayer.wet || localPlayer.wetCount > 0);
@@ -564,9 +629,18 @@ internal static partial class EngineFastPathPatch
         if (_waterGetDirty!(self) || _waterGetClearNext!(self))
         {
             GraphicsDevice gd = Main.instance.GraphicsDevice;
-            gd.SetRenderTarget(rt);
-            gd.Clear(new Color(0.5f, 0.5f, 0f, 1f));
-            gd.SetRenderTarget(null);
+            RenderTargetBinding[] previous = gd.GetRenderTargets();
+            try
+            {
+                gd.SetRenderTarget(rt);
+                gd.Clear(new Color(0.5f, 0.5f, 0f, 1f));
+                gd.SetRenderTarget(rtSwap);
+                gd.Clear(new Color(0.5f, 0.5f, 0f, 1f));
+            }
+            finally
+            {
+                gd.SetRenderTargets(previous);
+            }
             _waterSetClearNext!(self, false);
             _waterSetDirty!(self, false);
         }
@@ -831,6 +905,8 @@ internal static partial class EngineFastPathPatch
 
     private delegate void AdjSquareTileFrameOrig(int i, int j, bool resetFrame);
     private delegate void AdjSquareTileFrameHook(AdjSquareTileFrameOrig orig, int i, int j, bool resetFrame);
+    private delegate bool PlaceLiquidOrig(int x, int y, byte liquidType, byte amount);
+    private delegate bool PlaceLiquidHook(PlaceLiquidOrig orig, int x, int y, byte liquidType, byte amount);
 
     private static void InstallAdjTilesThrottle(List<IDisposable> group, DetourConfig order)
     {
@@ -842,6 +918,13 @@ internal static partial class EngineFastPathPatch
             PerfPatchManager.Method(typeof(WorldGen), nameof(WorldGen.SquareTileFrame), typeof(int), typeof(int), typeof(bool)),
             (AdjSquareTileFrameHook)OnAdjSquareTileFrame,
             order));
+        MethodInfo? placeLiquid = typeof(WorldGen).GetMethod(
+            nameof(WorldGen.PlaceLiquid), AnyMember, null,
+            new[] { typeof(int), typeof(int), typeof(byte), typeof(byte) }, null);
+        if (placeLiquid is not null)
+        {
+            group.Add(new Hook(placeLiquid, (PlaceLiquidHook)OnPlaceLiquid, order));
+        }
     }
 
     private static void OnAdjSquareTileFrame(AdjSquareTileFrameOrig orig, int i, int j, bool resetFrame)
@@ -849,8 +932,52 @@ internal static partial class EngineFastPathPatch
         unchecked
         {
             _adjTileEpoch++;
+            _liquidMutationEpoch++;
         }
         orig(i, j, resetFrame);
+    }
+
+    private static bool OnPlaceLiquid(PlaceLiquidOrig orig, int x, int y, byte liquidType, byte amount)
+    {
+        bool result = orig(x, y, liquidType, amount);
+        unchecked
+        {
+            _liquidMutationEpoch++;
+        }
+        _hasLiquidScanCache = false;
+        _hasPreparedLiquidCache = false;
+        return result;
+    }
+
+    internal static bool CanReuseAdjTilesCache(
+        bool valid,
+        bool playerInventory,
+        int lastEpoch,
+        int currentEpoch,
+        int lastLiquidEpoch,
+        int currentLiquidEpoch,
+        int lastTileX,
+        int tileX,
+        int lastTileY,
+        int tileY,
+        bool lastArtisan,
+        bool artisan,
+        int lastZoneFlags,
+        int zoneFlags,
+        int numLiquid,
+        uint lastTick,
+        uint currentTick)
+    {
+        return valid &&
+               !playerInventory &&
+               numLiquid == 0 &&
+               lastEpoch == currentEpoch &&
+               lastLiquidEpoch == currentLiquidEpoch &&
+               lastTileX == tileX &&
+               lastTileY == tileY &&
+               lastArtisan == artisan &&
+               lastZoneFlags == zoneFlags &&
+               unchecked(currentTick - lastTick) < 15u;
     }
 
     private static void OnPlayerAdjTiles(PlayerAdjTilesOrig orig, Player self)
@@ -872,15 +999,32 @@ internal static partial class EngineFastPathPatch
         int tx = (int)((self.position.X + (self.width / 2)) / 16f);
         int ty = (int)((self.position.Y + self.height) / 16f);
         bool bread = self.ateArtisanBread;
+        int zoneFlags =
+            (self.ZoneSnow ? 1 : 0) |
+            (self.ZoneGraveyard ? 2 : 0) |
+            (self.ZoneShimmer ? 4 : 0);
         uint tick = Main.GameUpdateCount;
         int epoch = _adjTileEpoch;
+        int liquidEpoch = _liquidMutationEpoch;
 
-        if (AdjValid[id] &&
-            AdjLastEpoch[id] == epoch &&
-            AdjLastTileX[id] == tx &&
-            AdjLastTileY[id] == ty &&
-            AdjLastArtisan[id] == bread &&
-            unchecked(tick - AdjLastTick[id]) < 15u)
+        if (CanReuseAdjTilesCache(
+                AdjValid[id],
+                Main.playerInventory,
+                AdjLastEpoch[id],
+                epoch,
+                AdjLastLiquidEpoch[id],
+                liquidEpoch,
+                AdjLastTileX[id],
+                tx,
+                AdjLastTileY[id],
+                ty,
+                AdjLastArtisan[id],
+                bread,
+                AdjLastZoneFlags[id],
+                zoneFlags,
+                Liquid.numLiquid,
+                AdjLastTick[id],
+                tick))
         {
             return;
         }
@@ -889,8 +1033,10 @@ internal static partial class EngineFastPathPatch
         AdjLastTileX[id] = tx;
         AdjLastTileY[id] = ty;
         AdjLastArtisan[id] = bread;
+        AdjLastZoneFlags[id] = zoneFlags;
         AdjLastTick[id] = tick;
         AdjLastEpoch[id] = epoch;
+        AdjLastLiquidEpoch[id] = liquidEpoch;
         AdjValid[id] = true;
     }
 
@@ -899,6 +1045,8 @@ internal static partial class EngineFastPathPatch
         Array.Clear(AdjValid, 0, AdjValid.Length);
         Array.Clear(AdjLastTick, 0, AdjLastTick.Length);
         Array.Clear(AdjLastEpoch, 0, AdjLastEpoch.Length);
+        Array.Clear(AdjLastLiquidEpoch, 0, AdjLastLiquidEpoch.Length);
+        Array.Clear(AdjLastZoneFlags, 0, AdjLastZoneFlags.Length);
         _adjTileEpoch = 0;
     }
 
@@ -1093,56 +1241,217 @@ internal static partial class EngineFastPathPatch
         _liquidSetDrawArea = drawAreaField is not null && drawAreaField.FieldType == typeof(Rectangle)
             ? EmitFieldSetter<LiquidRenderer, Rectangle>(drawAreaField)
             : null;
-        _liquidScanInitialized = false;
+        LiquidStates.Clear();
         _liquidViewportHasAny = true;
         _liquidViewportHasNormal = true;
         _liquidViewportHasShimmer = true;
-        _liquidWasActive = true;
-        _liquidDryFastActive = false;
+        _hasPreparedLiquidCache = false;
+        _lastPreparedLiquidRenderer = null;
 
         group.Add(new Hook(internalPrepare, (LiquidPrepareHook)OnLiquidInternalPrepareDraw, order));
         group.Add(new Hook(drawNormal, (LiquidDrawNormalHook)OnLiquidDrawNormal, order));
         group.Add(new Hook(drawShimmer, (LiquidDrawShimmerHook)OnLiquidDrawShimmer, order));
+
+        MethodInfo? decompressTileBlock = typeof(NetMessage).GetMethod(
+            nameof(NetMessage.DecompressTileBlock), AnyMember, null, new[] { typeof(Stream) }, null);
+        if (decompressTileBlock is not null)
+        {
+            group.Add(new Hook(decompressTileBlock, (DecompressTileBlockHook)OnDecompressTileBlock, order));
+        }
+
+        MethodInfo? sectionTileFrame = typeof(WorldGen).GetMethod(
+            nameof(WorldGen.SectionTileFrame), AnyMember, null,
+            new[] { typeof(int), typeof(int), typeof(int), typeof(int) }, null);
+        if (sectionTileFrame is not null)
+        {
+            group.Add(new Hook(sectionTileFrame, (SectionTileFrameHook)OnSectionTileFrame, order));
+        }
+
+        MethodInfo? getData = typeof(MessageBuffer).GetMethod(
+            nameof(MessageBuffer.GetData), AnyMember, null,
+            new[] { typeof(int), typeof(int), typeof(int).MakeByRefType() }, null);
+        if (getData is not null)
+        {
+            group.Add(new Hook(getData, (MessageBufferGetDataHook)OnMessageBufferGetData, order));
+        }
+
+        _liquidPrepareHookActive = true;
+    }
+
+    internal static void NotifyWorldTilesMutated(bool liquidChanged)
+    {
+        unchecked
+        {
+            _adjTileEpoch++;
+            if (liquidChanged)
+            {
+                _liquidMutationEpoch++;
+            }
+        }
+
+        if (liquidChanged)
+        {
+            _hasLiquidScanCache = false;
+            _hasPreparedLiquidCache = false;
+        }
+
+        RenderTargetCachePatch.NotifyWorldTilesMutated(includeLiquid: liquidChanged);
+    }
+
+    internal static bool IsMpTileOrLiquidMutationMessage(int messageType, out bool liquidChanged)
+    {
+        switch (messageType)
+        {
+            case MessageID.TileSection:
+            case MessageID.TileFrameSection:
+            case MessageID.TileSquare:
+            case MessageID.LiquidUpdate:
+                liquidChanged = true;
+                return true;
+            case MessageID.TileManipulation:
+            case MessageID.PaintTile:
+            case MessageID.PaintWall:
+                liquidChanged = false;
+                return true;
+            default:
+                liquidChanged = false;
+                return false;
+        }
+    }
+
+    private static void OnDecompressTileBlock(DecompressTileBlockOrig orig, Stream stream)
+    {
+        orig(stream);
+        NotifyWorldTilesMutated(liquidChanged: true);
+    }
+
+    private static void OnSectionTileFrame(SectionTileFrameOrig orig, int startX, int startY, int endX, int endY)
+    {
+        orig(startX, startY, endX, endY);
+        NotifyWorldTilesMutated(liquidChanged: true);
+    }
+
+    private static void OnMessageBufferGetData(MessageBufferGetDataOrig orig, MessageBuffer self, int start, int length, out int messageType)
+    {
+        orig(self, start, length, out messageType);
+        if (Main.netMode == 1 && IsMpTileOrLiquidMutationMessage(messageType, out bool liquidChanged))
+        {
+            NotifyWorldTilesMutated(liquidChanged);
+        }
+    }
+
+    internal static bool CanReuseLiquidScanCache(
+        bool hasCache,
+        Rectangle lastArea,
+        Rectangle drawArea,
+        uint lastTick,
+        uint currentTick,
+        int lastEpoch,
+        int currentEpoch,
+        bool viewportHasAny,
+        int netMode,
+        int numLiquid)
+    {
+        if (!hasCache || lastArea != drawArea || lastEpoch != currentEpoch)
+        {
+            return false;
+        }
+
+        if (lastTick == currentTick)
+        {
+            return true;
+        }
+
+        // On MP clients (netMode == 1), Liquid.numLiquid is always 0; do not extend dry cache across ticks.
+        return !viewportHasAny &&
+               netMode != 1 &&
+               numLiquid == 0 &&
+               unchecked(currentTick - lastTick) < 15u;
+    }
+
+    internal static bool CanReusePreparedLiquid(
+        bool hasPreparedCache,
+        bool sameRenderer,
+        Rectangle lastArea,
+        Rectangle drawArea,
+        uint lastTick,
+        uint currentTick,
+        int lastEpoch,
+        int currentEpoch,
+        Rectangle cachedArea)
+    {
+        return hasPreparedCache &&
+               sameRenderer &&
+               lastArea == drawArea &&
+               lastTick == currentTick &&
+               lastEpoch == currentEpoch &&
+               cachedArea == drawArea;
     }
 
     private static void OnLiquidInternalPrepareDraw(LiquidPrepareOrig orig, LiquidRenderer self, Rectangle drawArea)
     {
         if (self is null || (_liquidGetWaveFilters is not null && _liquidGetWaveFilters(self) is not null))
         {
-            _liquidScanInitialized = true;
-            _liquidViewportHasAny = true;
-            _liquidViewportHasNormal = true;
-            _liquidViewportHasShimmer = true;
-            _liquidWasActive = true;
-            _liquidDryFastActive = false;
+            if (self is not null) LiquidStates.Remove(self);
+            _hasLiquidScanCache = false;
+            _hasPreparedLiquidCache = false;
             orig(self!, drawArea);
+            _liquidPrepareRunCount++;
+            return;
+        }
+
+        uint tick = Main.GameUpdateCount;
+        int epoch = unchecked(_adjTileEpoch ^ (_liquidMutationEpoch * 397));
+        if (CanReusePreparedLiquid(
+                _hasPreparedLiquidCache,
+                ReferenceEquals(_lastPreparedLiquidRenderer, self),
+                _lastPreparedLiquidArea,
+                drawArea,
+                _lastPreparedLiquidTick,
+                tick,
+                _lastPreparedLiquidEpoch,
+                epoch,
+                self.GetCachedDrawArea()))
+        {
             return;
         }
 
         bool hasLiquid = ViewportHasAnyLiquid(drawArea, out bool hasNormal, out bool hasShimmer);
-        _liquidScanInitialized = true;
+        LiquidVisibility state = VisibilityFor(self);
+        state.Normal = hasNormal;
+        state.Shimmer = hasShimmer;
         _liquidViewportHasAny = hasLiquid;
         _liquidViewportHasNormal = hasNormal;
         _liquidViewportHasShimmer = hasShimmer;
 
         if (hasLiquid)
         {
-            _liquidWasActive = true;
-            _liquidDryFastActive = false;
+            state.WasActive = true;
             orig(self, drawArea);
+            _liquidPrepareRunCount++;
+            _lastPreparedLiquidRenderer = self;
+            _lastPreparedLiquidArea = drawArea;
+            _lastPreparedLiquidTick = tick;
+            _lastPreparedLiquidEpoch = epoch;
+            _hasPreparedLiquidCache = true;
             return;
         }
 
         Rectangle cachedArea = self.GetCachedDrawArea();
-        if (_liquidWasActive ||
+        if (state.WasActive ||
             cachedArea.Width != drawArea.Width ||
             cachedArea.Height != drawArea.Height ||
             (_liquidSetDrawArea is null && cachedArea != drawArea))
         {
             // Prepare the draw area and its backing arrays together on transitions and resize changes.
-            _liquidWasActive = false;
-            _liquidDryFastActive = false;
+            state.WasActive = false;
             orig(self, drawArea);
+            _liquidPrepareRunCount++;
+            _lastPreparedLiquidRenderer = self;
+            _lastPreparedLiquidArea = drawArea;
+            _lastPreparedLiquidTick = tick;
+            _lastPreparedLiquidEpoch = epoch;
+            _hasPreparedLiquidCache = true;
             return;
         }
 
@@ -1151,39 +1460,34 @@ internal static partial class EngineFastPathPatch
             _liquidSetDrawArea(self, drawArea);
         }
 
-        _liquidDryFastActive = true;
+        _hasPreparedLiquidCache = false;
     }
 
     private static bool ViewportHasAnyLiquid(Rectangle drawArea, out bool hasNormal, out bool hasShimmer)
     {
         uint tick = Main.GameUpdateCount;
-        if (_hasLiquidScanCache &&
-            !_liquidViewportHasAny &&
-            Liquid.numLiquid == 0 &&
-            drawArea == _lastLiquidDrawArea &&
-            unchecked(tick - _lastLiquidScanTick) < 15u)
+        int epoch = _liquidMutationEpoch;
+        if (CanReuseLiquidScanCache(
+                _hasLiquidScanCache,
+                _lastLiquidDrawArea,
+                drawArea,
+                _lastLiquidScanTick,
+                tick,
+                _lastLiquidScanEpoch,
+                epoch,
+                _liquidViewportHasAny,
+                Main.netMode,
+                Liquid.numLiquid))
         {
-            hasNormal = false;
-            hasShimmer = false;
-            return false;
-        }
-
-        if (RenderTargetCachePatch.TryGetCachedViewportHasLiquid(drawArea, out bool cachedHasLiquid) &&
-            !cachedHasLiquid)
-        {
-            _lastLiquidDrawArea = drawArea;
-            _lastLiquidScanTick = tick;
-            _hasLiquidScanCache = true;
-            hasNormal = false;
-            hasShimmer = false;
-            return false;
+            hasNormal = _liquidViewportHasNormal;
+            hasShimmer = _liquidViewportHasShimmer;
+            return _liquidViewportHasAny;
         }
 
         int x0 = Math.Max(0, drawArea.X - 2);
         int y0 = Math.Max(0, drawArea.Y - 2);
         int x1 = Math.Min(Main.maxTilesX, drawArea.X + drawArea.Width + 2);
         int y1 = Math.Min(Main.maxTilesY, drawArea.Y + drawArea.Height + 2);
-
         hasNormal = false;
         hasShimmer = false;
         for (int x = x0; x < x1; x++)
@@ -1204,23 +1508,21 @@ internal static partial class EngineFastPathPatch
 
                     if (hasNormal && hasShimmer)
                     {
-                        _hasLiquidScanCache = false;
+                        _lastLiquidDrawArea = drawArea;
+                        _lastLiquidScanTick = tick;
+                        _lastLiquidScanEpoch = epoch;
+                        _hasLiquidScanCache = true;
                         return true;
                     }
                 }
             }
         }
 
-        if (hasNormal || hasShimmer)
-        {
-            _hasLiquidScanCache = false;
-            return true;
-        }
-
         _lastLiquidDrawArea = drawArea;
         _lastLiquidScanTick = tick;
+        _lastLiquidScanEpoch = epoch;
         _hasLiquidScanCache = true;
-        return false;
+        return hasNormal || hasShimmer;
     }
 
     private static void OnLiquidDrawNormal(
@@ -1232,7 +1534,7 @@ internal static partial class EngineFastPathPatch
         float globalAlpha,
         bool isBackgroundDraw)
     {
-        if (_liquidDryFastActive || (_liquidScanInitialized && !_liquidViewportHasNormal))
+        if (!VisibilityFor(self).Normal)
         {
             return;
         }
@@ -1247,7 +1549,7 @@ internal static partial class EngineFastPathPatch
         Vector2 drawOffset,
         bool isBackgroundDraw)
     {
-        if (_liquidDryFastActive || (_liquidScanInitialized && !_liquidViewportHasShimmer))
+        if (!VisibilityFor(self).Shimmer)
         {
             return;
         }
@@ -1259,15 +1561,21 @@ internal static partial class EngineFastPathPatch
     {
         _liquidGetWaveFilters = null;
         _liquidSetDrawArea = null;
-        _liquidScanInitialized = false;
+        _liquidPrepareHookActive = false;
+        LiquidStates.Clear();
         _liquidViewportHasAny = true;
         _liquidViewportHasNormal = true;
         _liquidViewportHasShimmer = true;
-        _liquidWasActive = true;
-        _liquidDryFastActive = false;
         _hasLiquidScanCache = false;
         _lastLiquidDrawArea = default;
         _lastLiquidScanTick = 0;
+        _lastLiquidScanEpoch = 0;
+        _liquidMutationEpoch = 0;
+        _lastPreparedLiquidRenderer = null;
+        _lastPreparedLiquidArea = default;
+        _lastPreparedLiquidTick = 0;
+        _lastPreparedLiquidEpoch = 0;
+        _hasPreparedLiquidCache = false;
     }
 
     // ---- Batch 1 (#63): TimeLogger idle syscall gate ----------------------------------------

@@ -60,6 +60,7 @@ internal static class AssetMemoryPatch
     private static FieldInfo? _hmRootField;
     private static FieldInfo? _hmRootCloneIlField;
     private static ILHook? _hmRebuildHook;
+    private static int _hookCloneFailureLogged;
 
     private sealed class PooledXnbStream : MemoryStream
     {
@@ -333,7 +334,10 @@ internal static class AssetMemoryPatch
         return array;
     }
 
-    private static void ReturnXnbBuffer(byte[] array)
+    internal static MemoryStream CreatePooledXnbStream(byte[] buffer, int index, int count) =>
+        new PooledXnbStream(buffer, index, count, writable: false, publiclyVisible: true);
+
+    internal static void ReturnXnbBuffer(byte[] array)
     {
         int bucket = array.Length;
         if (BucketOf(bucket) != bucket)
@@ -786,10 +790,11 @@ internal static class AssetMemoryPatch
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[MobilePerfMemory] HookMemory cleanup failed: {ex.Message}");
+                Console.WriteLine($"[MobilePerfMemory] HookMemory rebuild hook disposal failed: {ex.Message}");
             }
             finally
             {
+                Interlocked.Exchange(ref _hookCloneFailureLogged, 0);
                 _hmRebuildHook = null;
                 TrimmedClones.Clear();
             }
@@ -819,7 +824,8 @@ internal static class AssetMemoryPatch
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[MobilePerfMemory] HookMemory rebuild failed for {source}: {ex.Message}");
+            if (Interlocked.Exchange(ref _hookCloneFailureLogged, 1) == 0)
+                Console.WriteLine($"[MobilePerfMemory] HookMemory IL clone rebuild failed: {ex}");
         }
     }
 

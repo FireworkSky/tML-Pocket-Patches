@@ -328,28 +328,27 @@ internal static partial class LuminancePerfPatch
         return dm.CreateDelegate<Func<int>>();
     }
 
-    private static Func<object, bool>? EmitStepAndCheckMetaballDead(Type mtType, Type miType)
+    private static Func<object, object, bool>? EmitStepAndCheckMetaballDead(Type mtType, Type miType)
     {
         MethodInfo? updateP = mtType.GetMethod("UpdateParticle", AnyFlags, null, new[] { miType }, null);
         MethodInfo? shouldKill = mtType.GetMethod("ShouldKillParticle", AnyFlags, null, new[] { miType }, null);
         FieldInfo? fCenter = miType.GetField("Center", AnyFlags);
         FieldInfo? fVel = miType.GetField("Velocity", AnyFlags);
-        FieldInfo? fOwner = typeof(LuminancePerfPatch).GetField(nameof(_currentMetaballOwner), AnyFlags);
         MethodInfo? vecAdd = typeof(Vector2).GetMethod("op_Addition", new[] { typeof(Vector2), typeof(Vector2) });
-        if (updateP is null || shouldKill is null || fCenter is null || fVel is null || fOwner is null || vecAdd is null)
+        if (updateP is null || shouldKill is null || fCenter is null || fVel is null || vecAdd is null)
         {
             return null;
         }
 
-        var dm = new DynamicMethod("Lum_StepMetaball", typeof(bool), new[] { typeof(object) }, typeof(LuminancePerfPatch), true);
+        var dm = new DynamicMethod("Lum_StepMetaball", typeof(bool), new[] { typeof(object), typeof(object) }, typeof(LuminancePerfPatch), true);
         ILGenerator il = dm.GetILGenerator();
         LocalBuilder mLocal = il.DeclareLocal(mtType);
         LocalBuilder pLocal = il.DeclareLocal(miType);
 
-        il.Emit(EmitOpCodes.Ldsfld, fOwner);
+        il.Emit(EmitOpCodes.Ldarg_0);
         il.Emit(EmitOpCodes.Castclass, mtType);
         il.Emit(EmitOpCodes.Stloc, mLocal);
-        il.Emit(EmitOpCodes.Ldarg_0);
+        il.Emit(EmitOpCodes.Ldarg_1);
         il.Emit(EmitOpCodes.Castclass, miType);
         il.Emit(EmitOpCodes.Stloc, pLocal);
 
@@ -372,6 +371,6 @@ internal static partial class LuminancePerfPatch
         il.Emit(EmitOpCodes.Ldloc, pLocal);
         il.Emit(EmitOpCodes.Callvirt, shouldKill);
         il.Emit(EmitOpCodes.Ret);
-        return dm.CreateDelegate<Func<object, bool>>();
+        return dm.CreateDelegate<Func<object, object, bool>>();
     }
 }

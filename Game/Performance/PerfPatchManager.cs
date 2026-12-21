@@ -285,9 +285,14 @@ public static class PerfPatchManager
             PerfFixes.TextureAheadPatch.OnWorldUnload();
             PerfFixes.SectionsAheadPatch.OnWorldUnload();
             PerfFixes.HighFpsFramePatch.OnWorldUnload();
+            PerfFixes.TextAndUiFastPathPatch.OnWorldUnload();
             PerfFixes.EntityReplayPatch.OnWorldUnload();
             PerfFixes.MultiplayerPerfPatch.OnWorldUnload();
             PerfFixes.ModPackFixesCoordinator.OnWorldUnload();
+            NoxusBossPerfPatch.OnWorldUnload();
+            EngineFastPathPatch.OnWorldUnload();
+            SimulationAndWorldFastPathPatch.OnWorldUnload();
+            GpuBandwidthFastPathPatch.OnWorldUnload();
 
             PerfConfig cfg = CurrentConfig;
             if (!GcTuningPatch.IsInitialized)
@@ -432,6 +437,11 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
+        foreach (IDisposable hook in DrawMurderAuroraScratchPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
         foreach (IDisposable hook in LightingFastColorPatch.Install(config))
         {
             RegisterModHook(hook);
@@ -534,7 +544,6 @@ public static class PerfPatchManager
         {
             RegisterModHook(hook);
         }
-
         if (HasStandalonePerformanceFixesMod())
         {
             return;

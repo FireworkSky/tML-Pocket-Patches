@@ -38,6 +38,8 @@ internal static class TouchInputPatch
     [DllImport("main", EntryPoint = "tml_pocket_read_surface_mouse")]
     private static extern int ReadSurfaceMouse(out float x, out float y, out int buttons);
     private static bool _hasSurfaceMouseBridge = true;
+    private static bool _hasHardwareInputBridge = true;
+    private static int _syntheticWheelDelta;
     private static MouseState? _surfaceMouse;
     private static bool _usingHardwareMouse;
     private static long _hardwareMouseSeq;
@@ -73,6 +75,8 @@ internal static class TouchInputPatch
             }
         }
         AppContext.SetData("MobileLauncher.HardwareMouseSeq", (Func<long>)(() => Volatile.Read(ref _hardwareMouseSeq)));
+        AppContext.SetData("MobileLauncher.NotifySyntheticWheel", (Action<int>)(delta => Interlocked.Add(ref _syntheticWheelDelta, delta)));
+        AppContext.SetData("MobileLauncher.SetShowMouseCursor", (Action<bool>)(visible => _cachedShowMouseCursor = visible));
         Patcher.Log("SDL3 finger input active. Gesture and hardware mouse bridge installed.");
     }
 
@@ -186,6 +190,39 @@ internal static class TouchInputPatch
         if (ShouldShowMouseCursor()) orig(sb, color, rot, scale, manualPosition, cursorSlot, specialMode);
     }
 
+    private static bool ReadNativeHardwareInputActive()
+    {
+        if (!_hasHardwareInputBridge)
+        {
+            return false;
+        }
+
+        try
+        {
+            return HardwareInputActive() != 0;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            _hasHardwareInputBridge = false;
+            return false;
+        }
+    }
+
+    internal static bool ShouldAcceptFallbackHardwareMouse(
+        bool isAndroid,
+        bool nativeHardwareInputActive,
+        bool hwAnyButton,
+        bool hwMoved,
+        bool hwScrolled)
+    {
+        if (isAndroid && !nativeHardwareInputActive)
+        {
+            return false;
+        }
+
+        return hwAnyButton || hwMoved || hwScrolled;
+    }
+
     public static bool PlayerInputMouseInputPrefix()
     {
         try
@@ -200,8 +237,9 @@ internal static class TouchInputPatch
             PlayerInput.ScrollWheelValue += nativeMouse.ScrollWheelValue;
             // Keep the native baseline current during surface-mouse and touch ownership.
             // Otherwise switching back to touch replays the last hardware movement.
-            bool nativeChanged = _hasNativeMouse && (nativeMouse.X != _lastNativeMouseX
-                || nativeMouse.Y != _lastNativeMouseY || nativeMouse.ScrollWheelValue != _lastNativeScrollWheel);
+            int syntheticDelta = Interlocked.Exchange(ref _syntheticWheelDelta, 0);
+            bool moved = _hasNativeMouse && (nativeMouse.X != _lastNativeMouseX || nativeMouse.Y != _lastNativeMouseY);
+            bool scrolled = _hasNativeMouse && nativeMouse.ScrollWheelValue != unchecked(_lastNativeScrollWheel + syntheticDelta);
             _lastNativeMouseX = nativeMouse.X;
             _lastNativeMouseY = nativeMouse.Y;
             _lastNativeScrollWheel = nativeMouse.ScrollWheelValue;
@@ -245,7 +283,9 @@ internal static class TouchInputPatch
                     || nativeMouse.MiddleButton == ButtonState.Pressed
                     || nativeMouse.XButton1 == ButtonState.Pressed
                     || nativeMouse.XButton2 == ButtonState.Pressed;
-                if (hwAnyButton || nativeChanged)
+                bool android = OperatingSystem.IsAndroid();
+                if ((hwAnyButton || moved || scrolled) && ShouldAcceptFallbackHardwareMouse(
+                    android, android && ReadNativeHardwareInputActive(), hwAnyButton, moved, scrolled))
                 {
                     _usingHardwareMouse = true;
                     Interlocked.Increment(ref _hardwareMouseSeq);
@@ -388,7 +428,7 @@ internal static class TouchInputPatch
         if (!pressed) {
             _menuPressHeld = _menuPressConsumed = false;
             _menuPressState = null;
-        } else if (!_menuPressHeld && Main.gameMenu && HardwareInputActive() == 0) {
+        } else if (!_menuPressHeld && Main.gameMenu && !ReadNativeHardwareInputActive()) {
             _menuPressHeld = true;
             _menuPressMode = Main.menuMode;
             _menuPressState = Main.menuMode == 888 ? Main.MenuUI?.CurrentState : null;

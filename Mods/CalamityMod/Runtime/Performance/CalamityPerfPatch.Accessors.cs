@@ -385,4 +385,38 @@ internal static partial class CalamityPerfPatch
         il.Emit(EmitOpCodes.Ret);
         return (SetDynamicVbDataDelegate)dm.CreateDelegate(typeof(SetDynamicVbDataDelegate));
     }
+
+    private static Action<object>? GetOrCompileQueueClear(Type collectionType)
+    {
+        if (ReferenceEquals(_cachedQueueClearType, collectionType))
+        {
+            return _cachedQueueClear;
+        }
+
+        if (!QueueClearCache.TryGetValue(collectionType, out Action<object>? compiled))
+        {
+            MethodInfo? clearM = collectionType.GetMethod("Clear", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+            if (clearM is not null)
+            {
+                var dm = new DynamicMethod(
+                    $"CalamityQueueClear_{collectionType.Name}",
+                    typeof(void),
+                    new[] { typeof(object) },
+                    typeof(CalamityPerfPatch).Module,
+                    skipVisibility: true);
+                ILGenerator il = dm.GetILGenerator();
+                il.Emit(EmitOpCodes.Ldarg_0);
+                il.Emit(EmitOpCodes.Castclass, collectionType);
+                il.Emit(EmitOpCodes.Callvirt, clearM);
+                il.Emit(EmitOpCodes.Ret);
+                compiled = (Action<object>)dm.CreateDelegate(typeof(Action<object>));
+            }
+
+            QueueClearCache[collectionType] = compiled;
+        }
+
+        _cachedQueueClearType = collectionType;
+        _cachedQueueClear = compiled;
+        return compiled;
+    }
 }

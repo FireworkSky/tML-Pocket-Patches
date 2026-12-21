@@ -201,10 +201,7 @@ internal static partial class LuminancePerfPatch
         // Replace [vbSetIdx .. drawIdx] with call to UploadAndDraw* (keeping original first instruction as jump target!).
         var cursor = new ILCursor(il);
         cursor.Index = vbSetIdx;
-        if (insertRasterBeforeApply)
-        {
-            cursor.Emit(CecilOpCodes.Call, il.Import(applyRaster));
-        }
+        cursor.Emit(CecilOpCodes.Call, il.Import(applyRaster));
 
         if (useQuadIndices)
         {
@@ -270,7 +267,7 @@ internal static partial class LuminancePerfPatch
     {
         GraphicsDevice gd = Main.instance.GraphicsDevice;
         gd.RasterizerState = IsolatedCullNoneScreen;
-        gd.ScissorRectangle = new Rectangle(0, 0, Main.screenWidth, Main.screenHeight);
+        gd.ScissorRectangle = gd.Viewport.Bounds;
     }
 
     private static void UploadAndDrawMainIndexed(short vertCount, short idxCount)
@@ -297,7 +294,7 @@ internal static partial class LuminancePerfPatch
         DynamicIndexBuffer? ib = _getPrimIb?.Invoke();
         Array? verts = _getPrimMainVerts?.Invoke();
         SetDynamicVbDataDelegate? setVb = _setDynamicVbData;
-        if (vb is null || ib is null || verts is null || setVb is null || vertCount <= 0 || idxCount < 3)
+        if (vb is null || vb.IsDisposed || ib is null || ib.IsDisposed || verts is null || setVb is null || vertCount <= 0 || idxCount < 3)
         {
             return;
         }
@@ -356,7 +353,7 @@ internal static partial class LuminancePerfPatch
         DynamicVertexBuffer? vb = _getPrimVb?.Invoke();
         Array? verts = _getPrimMainVerts?.Invoke();
         SetDynamicVbDataDelegate? setVb = _setDynamicVbData;
-        if (vb is null || verts is null || setVb is null || vertCount < 3)
+        if (vb is null || vb.IsDisposed || verts is null || setVb is null || vertCount < 3)
         {
             return;
         }

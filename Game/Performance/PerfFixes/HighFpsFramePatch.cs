@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
@@ -53,16 +55,20 @@ internal static class HighFpsFramePatch
 
     // ---- BlurAhead state ----
     private const int ScanState = 2;
-    private static FieldInfo? _blurWorkingField;
-    private static FieldInfo? _blurStateField;
+    private static Func<LightingEngine, int>? _blurGetState;
     private static Action<LightingEngine>? _blurDecay;
     private static Action<LightingEngine>? _blurPerFrameLights;
-    private static EngineOrig? _blurPresent;
     private static volatile bool _blurInFlight;
     private static readonly ManualResetEventSlim BlurDone = new(initialState: true);
     private static Exception? _blurFault;
     private static LightingEngine? _blurOwner;
     private static volatile bool _blurActive;
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "Present")]
+    private static extern void PresentSettledBlur(LightingEngine engine);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_workingLightMap")]
+    private static extern ref LightMap? BlurWorkingLightMapRef(LightingEngine engine);
 
     // ---- TickSplit state ----
     private static Action<Main, Stopwatch>? _tsInWorld;
@@ -273,11 +279,40 @@ internal static class HighFpsFramePatch
     // 3. BlurAhead (background LightMap.Blur with safe sync & zero handle alloc)
     // =========================================================================
 
+    private static Func<LightingEngine, int>? EmitInt32EnumFieldGetter(FieldInfo field)
+    {
+        Type fieldType = field.FieldType;
+        if (fieldType != typeof(int) &&
+            (!fieldType.IsEnum || Enum.GetUnderlyingType(fieldType) != typeof(int)))
+        {
+            return null;
+        }
+
+        try
+        {
+            var dm = new DynamicMethod(
+                "HighFps_GetBlurState",
+                typeof(int),
+                new[] { typeof(LightingEngine) },
+                typeof(LightingEngine),
+                skipVisibility: true);
+            ILGenerator il = dm.GetILGenerator();
+            il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldfld, field);
+            il.Emit(System.Reflection.Emit.OpCodes.Ret);
+            return (Func<LightingEngine, int>)dm.CreateDelegate(typeof(Func<LightingEngine, int>));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static void InstallBlurAhead(List<IDisposable> created)
     {
         Type engine = typeof(LightingEngine);
-        _blurWorkingField = engine.GetField("_workingLightMap", AnyFlags);
-        _blurStateField = engine.GetField("_state", AnyFlags);
+        FieldInfo? blurWorkingField = engine.GetField("_workingLightMap", AnyFlags);
+        FieldInfo? blurStateField = engine.GetField("_state", AnyFlags);
         MethodInfo? blurStep = engine.GetMethod("ProcessBlur", AnyFlags);
         MethodInfo? presentStep = engine.GetMethod("Present", AnyFlags);
         MethodInfo? decayStep = engine.GetMethod("UpdateLightDecay", AnyFlags);
@@ -286,13 +321,15 @@ internal static class HighFpsFramePatch
         MethodInfo? rebuild = engine.GetMethod("Rebuild", AnyFlags);
         MethodInfo? clear = engine.GetMethod("Clear", AnyFlags);
 
-        if (_blurWorkingField?.FieldType != typeof(LightMap) || _blurStateField is null ||
+        if (blurWorkingField?.FieldType != typeof(LightMap) || blurStateField is null ||
             blurStep is null || presentStep is null || decayStep is null || lightsStep is null ||
             area is null || rebuild is null || clear is null)
         {
             return;
         }
 
+        _blurGetState = EmitInt32EnumFieldGetter(blurStateField)
+            ?? (self => Convert.ToInt32(blurStateField.GetValue(self)));
         _blurDecay = decayStep.CreateDelegate<Action<LightingEngine>>();
         _blurPerFrameLights = lightsStep.CreateDelegate<Action<LightingEngine>>();
         var order = new DetourConfig("app.com.tmlpocket.perf.blurahead", priority: 860);
@@ -308,7 +345,7 @@ internal static class HighFpsFramePatch
 
     private static void OnStartBlur(EngineOrig orig, LightingEngine self)
     {
-        if (!_blurActive || _blurWorkingField is null || _blurDecay is null || _blurPerFrameLights is null)
+        if (!_blurActive || _blurDecay is null || _blurPerFrameLights is null)
         {
             orig(self);
             return;
@@ -321,7 +358,8 @@ internal static class HighFpsFramePatch
 
         _blurDecay(self);
         _blurPerFrameLights(self);
-        if (_blurWorkingField.GetValue(self) is not LightMap map)
+        LightMap? map = BlurWorkingLightMapRef(self);
+        if (map is null)
         {
             return;
         }
@@ -350,7 +388,6 @@ internal static class HighFpsFramePatch
 
     private static void OnHoldPresent(EngineOrig orig, LightingEngine self)
     {
-        _blurPresent ??= orig;
         if (!_blurInFlight || !ReferenceEquals(_blurOwner, self))
         {
             orig(self);
@@ -359,9 +396,9 @@ internal static class HighFpsFramePatch
 
     private static void OnBlurProcessArea(AreaOrig orig, LightingEngine self, Rectangle area)
     {
-        if (_blurInFlight && ReferenceEquals(_blurOwner, self) && _blurStateField is not null)
+        if (_blurInFlight && ReferenceEquals(_blurOwner, self) && _blurGetState is not null)
         {
-            bool mustFinish = Convert.ToInt32(_blurStateField.GetValue(self)) == ScanState;
+            bool mustFinish = _blurGetState(self) == ScanState;
             SettleBlur(self, mustFinish);
         }
 
@@ -379,6 +416,7 @@ internal static class HighFpsFramePatch
             BlurDone.Wait();
         }
 
+        LightingEngine owner = _blurOwner ?? self;
         _blurInFlight = false;
         _blurOwner = null;
         if (_blurFault is not null)
@@ -387,7 +425,9 @@ internal static class HighFpsFramePatch
             _blurFault = null;
         }
 
-        _blurPresent?.Invoke(self);
+        // A second ProcessBlur can settle the first before OnHoldPresent has
+        // ever run. The latch is now open, so call the engine directly.
+        PresentSettledBlur(owner);
     }
 
     private static void OnDropBlur(EngineOrig orig, LightingEngine self)
@@ -735,31 +775,48 @@ internal static class HighFpsFramePatch
         orig(self, gameTime);
     }
 
+    internal static void CloseBegunInterpolators(object[] items, int[] stages, int stage, int begun, Action<object> end)
+    {
+        Exception? firstError = null;
+        for (int i = 0; i < begun; i++)
+        {
+            if (stages[i] != stage) continue;
+            try { end(items[i]); }
+            catch (Exception ex) { firstError ??= ex; }
+        }
+        if (firstError is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
+    }
+
     private static void RunSplitStage(Main self)
     {
         int stage = _tsNext;
         bool wasTicking = _tsGetTicking!();
         TickSplitResuming = true;
         TickSplitResumeAt = stage;
-        _tsSetTicking!(true);
         try
         {
-            ForEachInterpolator(_tsUpdateEverything!, stage, stage, _tsBegin!);
-            TickSplitPending = false;
-            if (!Main.gameMenu)
+            _tsSetTicking!(true);
+            (object[] items, int[] stages) = GetSortedInterpolators(_tsUpdateEverything!);
+            int begun = 0;
+            try
             {
-                _tsInWorld!(self, _tsWorldClock!(self));
+                for (; begun < items.Length; begun++)
+                    if (stages[begun] == stage) _tsBegin!(items[begun]);
+                TickSplitPending = false;
+                if (!Main.gameMenu)
+                    _tsInWorld!(self, _tsWorldClock!(self));
+                if (!TickSplitPending)
+                {
+                    _tsDoneStage = 3;
+                    TickSplitCompleted++;
+                }
             }
-
-            if (TickSplitPending)
+            finally
             {
-                ForEachInterpolator(_tsUpdateEverything!, 0, _tsDoneStage, _tsEnd!);
-                return;
+                // Previous stages have already closed their own keyframes.
+                CloseBegunInterpolators(items, stages, stage, begun, _tsEnd!);
             }
-
-            _tsDoneStage = 3;
-            TickSplitCompleted++;
-            ForEachInterpolator(_tsUpdateEverything!, 0, 3, _tsEnd!);
         }
         catch (Exception) when (Main.ignoreErrors)
         {
@@ -783,11 +840,9 @@ internal static class HighFpsFramePatch
 
         WaitBlurDone();
         _blurActive = false;
-        _blurPresent = null;
         _blurDecay = null;
         _blurPerFrameLights = null;
-        _blurWorkingField = null;
-        _blurStateField = null;
+        _blurGetState = null;
 
         _tsActive = false;
         _tsSplitting = false;

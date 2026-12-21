@@ -93,7 +93,7 @@ internal static partial class LuminancePerfPatch
 
     internal static bool IsPixelationHookActive => _pixelationHookActive;
     private static IDictionary? _pixelCustomActions;
-    private static Queue<Action>?[] _pixelActionQueues = new Queue<Action>?[4];
+    private static readonly object?[] PixelLayerKeys = new object?[4];
 
     // ---- RenderTargetManager / ManagedRenderTarget state ----
     private delegate RenderTarget2D GetTargetHook(Func<object, RenderTarget2D> orig, object self);
@@ -160,6 +160,16 @@ internal static partial class LuminancePerfPatch
     private static IDictionary? _drawCollectionsByBlend;
     private static IDictionary? _manualDrawCollections;
     private static IDictionary? _manualRenderers;
+    private static readonly object ParticleSyncLock = new();
+    private static readonly List<(object Key, IList List)> ParticleDrawSnapshot = new(8);
+    private static readonly List<ArrayList> ParticleBuffers = new(8);
+
+    internal static void CopyParticleBucket(IList source, ArrayList buffer)
+    {
+        buffer.Clear();
+        for (int i = 0; i < source.Count; i++) buffer.Add(source[i]);
+    }
+    private static readonly List<object> ManualRendererSnapshot = new(8);
     private static Func<object, bool>? _stepAndCheckParticleDead;
     private static Func<object, bool>? _isParticleDead;
     private static Func<object, bool>? _getParticleManuallyDrawn;
@@ -181,7 +191,7 @@ internal static partial class LuminancePerfPatch
         RenderTarget2D b,
         Color clearColor);
 
-    private sealed class EffectParamSlotCache
+    internal sealed class EffectParamSlotCache
     {
         public readonly Effect Effect;
         public readonly Dictionary<string, EffectParameter?> Params = new(StringComparer.Ordinal);
@@ -191,6 +201,7 @@ internal static partial class LuminancePerfPatch
         public readonly EffectParameter? FocusPosition;
         public readonly EffectParameter? ScreenPosition;
         public readonly EffectParameter? ScreenSize;
+        public readonly EffectTechnique? Technique;
         public readonly EffectPass? DefaultPass;
         public readonly Dictionary<string, EffectPass?> Passes = new(StringComparer.Ordinal);
 
@@ -218,7 +229,8 @@ internal static partial class LuminancePerfPatch
             Params.TryGetValue("screenPosition", out ScreenPosition);
             Params.TryGetValue("screenSize", out ScreenSize);
 
-            EffectPassCollection? passes = effect.CurrentTechnique?.Passes;
+            Technique = effect.CurrentTechnique;
+            EffectPassCollection? passes = Technique?.Passes;
             if (passes is not null)
             {
                 for (int i = 0; i < passes.Count; i++)
@@ -232,6 +244,16 @@ internal static partial class LuminancePerfPatch
 
                 Passes.TryGetValue("AutoloadPass", out DefaultPass);
             }
+        }
+
+        internal EffectPass? GetPass(string? name)
+        {
+            // Parameters belong to the effect. Passes belong to one technique only.
+            EffectTechnique current = Effect.CurrentTechnique;
+            if (!ReferenceEquals(current, Technique))
+                return current.Passes[name ?? "AutoloadPass"];
+
+            return name is null or "AutoloadPass" ? DefaultPass : Passes.GetValueOrDefault(name);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -272,7 +294,7 @@ internal static partial class LuminancePerfPatch
     private static Func<object, IList?>? _getMetaballParticles;
     private static Func<object, Vector2>? _getMetaballInstCenter;
     private static Func<object, float>? _getMetaballInstSize;
-    private static Func<object, bool>? _stepAndCheckMetaballDead;
+    private static Func<object, object, bool>? _stepAndCheckMetaballDead;
     private static Action<object>? _metaballUpdate;
     private static Func<object, SpriteBatch, bool>? _metaballCustomBegin;
     private static Action<object>? _metaballDrawInstances;
@@ -427,7 +449,7 @@ internal static partial class LuminancePerfPatch
         {
             PixelLayerLists[i].Clear();
             PixelLayerHasContent[i] = false;
-            _pixelActionQueues[i] = null;
+            PixelLayerKeys[i] = null;
         }
 
         _pixelRendererInterface = null;
@@ -480,6 +502,9 @@ internal static partial class LuminancePerfPatch
         _drawParticle = null;
         _manualRendererRemove = null;
         _manualRendererRender = null;
+        ParticleBuffers.Clear();
+        ParticleDrawSnapshot.Clear();
+        ManualRendererSnapshot.Clear();
         _particleKill = null;
         _getMaxParticlesConfig = null;
         _particleEvictHint = 0;
@@ -517,7 +542,6 @@ internal static partial class LuminancePerfPatch
         _baseMetaballDrawInstances = null;
         _baseMetaballExtraDrawing = null;
         _baseMetaballCustomBegin = null;
-        _currentMetaballOwner = null;
         MetaballCanUseTightBbox.Clear();
 
         _cachedShakeNone = null;

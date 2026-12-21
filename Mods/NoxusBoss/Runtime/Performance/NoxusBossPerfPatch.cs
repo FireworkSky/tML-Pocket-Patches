@@ -56,6 +56,8 @@ internal static class NoxusBossPerfPatch
 
     // ---- TileTargetManagers demand-gating state ----
     private static bool _inInternalRecord;
+    private static Action? _refreshTiles;
+    private static Action? _refreshLiquids;
     private static bool _tileTargetEverRead;
     private static uint _tileTargetLastReadTick;
     private static bool _liquidTargetEverRead;
@@ -311,6 +313,7 @@ internal static class NoxusBossPerfPatch
         {
             _tileTargetEverRead = true;
             _tileTargetLastReadTick = Main.GameUpdateCount;
+            if (Program.IsMainThread && !Main.gameMenu) RefreshOnDemand(ref _refreshTiles);
         }
 
         return orig();
@@ -322,9 +325,42 @@ internal static class NoxusBossPerfPatch
         {
             _liquidTargetEverRead = true;
             _liquidTargetLastReadTick = Main.GameUpdateCount;
+            if (Program.IsMainThread && !Main.gameMenu) RefreshOnDemand(ref _refreshLiquids);
         }
 
         return orig();
+    }
+
+    private static void RefreshOnDemand(ref Action? pending)
+    {
+        Action? refresh = pending;
+        pending = null;
+        if (refresh is null) return;
+        var gd = Main.instance.GraphicsDevice;
+        var batch = Main.spriteBatch;
+        // A read can arrive inside a mod draw. Rebinding a discard target would
+        // wipe that draw. The read timestamp guarantees a refresh next frame.
+        if (gd is null || gd.IsDisposed || batch is null) return;
+        var state = PerfFixes.EntityReplayPatch.CaptureBatchState(batch);
+        var targets = gd.GetRenderTargets();
+        foreach (var binding in targets)
+            if (binding.RenderTarget is not RenderTarget2D { RenderTargetUsage: RenderTargetUsage.PreserveContents })
+                return;
+        var viewport = gd.Viewport;
+        var scissor = gd.ScissorRectangle;
+        if (state.Begun) batch.End();
+        try
+        {
+            refresh();
+        }
+        finally
+        {
+            gd.SetRenderTargets(targets);
+            gd.Viewport = viewport;
+            gd.ScissorRectangle = scissor;
+            if (state.Begun)
+                batch.Begin(state.Sort, state.Blend, state.Sampler, state.Depth, state.Raster, state.Effect, state.Matrix);
+        }
     }
 
     private static bool IsPermafrostKeepOnScreen()
@@ -341,11 +377,10 @@ internal static class NoxusBossPerfPatch
             return false;
         }
 
-        int screenTileX = (int)(Main.screenPosition.X / 16f) - 4;
-        int screenTileY = (int)(Main.screenPosition.Y / 16f) - 4;
-        int screenTileW = Main.screenWidth / 16 + 8;
-        int screenTileH = Main.screenHeight / 16 + 8;
-        return keep.Intersects(new Rectangle(screenTileX, screenTileY, screenTileW, screenTileH));
+        if (!ParticleBudgetPatch.TryGetViewport(out float left, out float top, out float width, out float height))
+            return true;
+        return keep.Intersects(new Rectangle((int)MathF.Floor(left / 16f) - 4, (int)MathF.Floor(top / 16f) - 4,
+            (int)MathF.Ceiling(width / 16f) + 9, (int)MathF.Ceiling(height / 16f) + 9));
     }
 
     private static bool IsCosmicWaterShaderActive()
@@ -389,9 +424,11 @@ internal static class NoxusBossPerfPatch
         bool recentRead = _tileTargetEverRead && unchecked(Main.GameUpdateCount - _tileTargetLastReadTick) <= DemandGraceFrames;
         if (!recentRead && !IsPermafrostKeepOnScreen())
         {
+            _refreshTiles ??= (Action)Delegate.CreateDelegate(typeof(Action), self, "RecordTiles");
             return;
         }
 
+        _refreshTiles = null;
         _inInternalRecord = true;
         try
         {
@@ -413,9 +450,11 @@ internal static class NoxusBossPerfPatch
         bool recentRead = _liquidTargetEverRead && unchecked(Main.GameUpdateCount - _liquidTargetLastReadTick) <= DemandGraceFrames;
         if (!recentRead && !IsCosmicWaterShaderActive())
         {
+            _refreshLiquids ??= (Action)Delegate.CreateDelegate(typeof(Action), self, "RecordLiquids");
             return;
         }
 
+        _refreshLiquids = null;
         _inInternalRecord = true;
         try
         {
@@ -740,6 +779,15 @@ internal static class NoxusBossPerfPatch
         }
     }
 
+    internal static void OnWorldUnload()
+    {
+        _refreshTiles = _refreshLiquids = null;
+        _inInternalRecord = false;
+        _tileTargetEverRead = _liquidTargetEverRead = false;
+        _tileTargetLastReadTick = _liquidTargetLastReadTick = 0;
+        _cachedCosmicWaterFilter = null;
+    }
+
     private static void ResetState()
     {
         _getShouldCreateSnapshot = null;
@@ -747,11 +795,7 @@ internal static class NoxusBossPerfPatch
         _getFinalPlayerTargets = null;
         _setFinalPlayerTargetNull = null;
 
-        _inInternalRecord = false;
-        _tileTargetEverRead = false;
-        _tileTargetLastReadTick = 0;
-        _liquidTargetEverRead = false;
-        _liquidTargetLastReadTick = 0;
+        OnWorldUnload();
         _getPermafrostKeepArea = null;
         _getLuminanceFilter = null;
         _getFilterOpacity = null;

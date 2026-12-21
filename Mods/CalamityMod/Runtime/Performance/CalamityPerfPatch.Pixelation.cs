@@ -225,14 +225,14 @@ internal static partial class CalamityPerfPatch
                 }
 
                 RenderTarget2D? rt = PixelTargetGetters[bit]?.Invoke();
-                if (rt is null || rt.IsDisposed)
+                if (rt is null || rt.IsDisposed || rt.IsContentLost)
                 {
                     continue;
                 }
 
+                swappedAny = true;
                 gd.SetRenderTarget(rt);
                 gd.Clear(Color.Transparent);
-                swappedAny = true;
 
                 int layerBit = 1 << bit;
                 Main.spriteBatch.Begin(
@@ -242,12 +242,17 @@ internal static partial class CalamityPerfPatch
                     DepthStencilState.None,
                     Main.Rasterizer,
                     null);
-                for (int i = 0; i < list.Count; i++)
+                try
                 {
-                    renderPrim(list[i], Main.spriteBatch, layerBit);
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        renderPrim(list[i], Main.spriteBatch, layerBit);
+                    }
                 }
-
-                Main.spriteBatch.End();
+                finally
+                {
+                    Main.spriteBatch.End();
+                }
                 PixelLayerHasContent[bit] = true;
             }
         }

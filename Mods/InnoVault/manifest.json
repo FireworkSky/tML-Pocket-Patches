@@ -1,0 +1,19 @@
+[
+  {
+    "id": "touch-innovault",
+    "scope": "mod",
+    "name": "InnoVault",
+    "description": "UIHandle panel layout and touch input",
+    "version": "1",
+    "targetMod": "InnoVault",
+    "required": true,
+    "settings": [
+      {
+        "key": "panelInput",
+        "label": "Adapt UIHandle layout and touch input",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  }
+]

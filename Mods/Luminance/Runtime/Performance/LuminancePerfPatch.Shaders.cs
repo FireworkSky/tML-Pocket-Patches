@@ -298,9 +298,7 @@ internal static partial class LuminancePerfPatch
             }
         }
 
-        EffectPass? pass = (passName is null || passName == "AutoloadPass")
-            ? slots.DefaultPass
-            : (slots.Passes.TryGetValue(passName, out EffectPass? found) ? found : null);
+        EffectPass? pass = slots.GetPass(passName);
         if (pass is not null)
         {
             pass.Apply();
@@ -488,7 +486,8 @@ internal static partial class LuminancePerfPatch
         if (output is not null)
         {
             gd.SetRenderTarget(screenTarget1);
-            sb.Begin(SpriteSortMode.Deferred, BlendState.AlphaBlend);
+            // Replace every pixel, including transparent pixels from the filter.
+            sb.Begin(SpriteSortMode.Deferred, BlendState.Opaque);
             sb.Draw(output, Vector2.Zero, Color.White);
             sb.End();
         }

@@ -39,6 +39,7 @@ internal static class HostSession
     private static Action restoreBossChecklistRecords;
     private static Action restoreModCompat;
     private static int hostSlot;
+    private static bool clientsInitialized;
     private static bool broadcasting;
     private static int syncFrame;
     private static Vector2 lastPosition;
@@ -223,26 +224,16 @@ internal static class HostSession
             Netplay.Disconnect = false;
             Netplay.IsListening = true;
             Netplay.HasClients = false;
-            NetMessage.buffer = new MessageBuffer[257];
-            for (int i = 0; i < NetMessage.buffer.Length; i++)
-                NetMessage.buffer[i] = new MessageBuffer { whoAmI = i };
-            Netplay.Clients = new RemoteClient[256];
-            for (int i = 0; i < Netplay.Clients.Length; i++)
-            {
-                // Id must precede Reset; otherwise every Reset replaces player zero.
-                RemoteClient client = Netplay.Clients[i] = new RemoteClient { Id = i, ReadBuffer = new byte[ushort.MaxValue] };
-                if (i != hostSlot)
-                    client.Reset();
-                else
-                {
-                    client.Socket = new LocalHostSocket(transport.CompleteSend);
-                    client.State = 10;
-                    client.IsActive = true; // Include the local host in join/name identity checks.
-                    client.Name = Main.LocalPlayer.name;
-                    client.IsAnnouncementCompleted = true;
-                    FillHostSections();
-                }
-            }
+            int activeLimit = Math.Clamp(Main.maxNetPlayers, 1, 255);
+            PrepareHostSlots(ref NetMessage.buffer, ref Netplay.Clients, hostSlot, activeLimit);
+            clientsInitialized = true;
+            RemoteClient hostClient = Netplay.Clients[hostSlot];
+            hostClient.Socket = new LocalHostSocket(transport.CompleteSend);
+            hostClient.State = 10;
+            hostClient.IsActive = true; // Include the local host in join/name identity checks.
+            hostClient.Name = Main.LocalPlayer.name;
+            hostClient.IsAnnouncementCompleted = true;
+            FillHostSections();
             Main.LocalPlayer.active = true;
             Array.Clear(Main.countsAsHostForGameplay);
             Main.countsAsHostForGameplay[hostSlot] = true;
@@ -288,7 +279,7 @@ internal static class HostSession
                 Cleanup(Netplay.StopBroadCasting);
                 broadcasting = false;
             }
-            if (Netplay.Clients != snapshot.Clients)
+            if (clientsInitialized && Netplay.Clients != null)
             {
                 for (int i = 0; i < Netplay.Clients.Length; i++)
                 {
@@ -296,6 +287,7 @@ internal static class HostSession
                     if (client == null || i == hostSlot)
                         continue;
                     Cleanup(() => client.Socket?.Close());
+                    ReleasePeerReadBuffer(client);
                     if (Main.player[i].active)
                     {
                         Main.player[i].active = false;
@@ -313,7 +305,8 @@ internal static class HostSession
             restoreModCompat = null;
             Cleanup(() => restoreBossChecklistRecords?.Invoke());
             restoreBossChecklistRecords = null;
-            snapshot.Restore();
+            snapshot.Restore(hostSlot, clientsInitialized);
+            clientsInitialized = false;
             snapshot = null;
             state = SessionState.Idle;
         }
@@ -339,8 +332,7 @@ internal static class HostSession
                 for (int i = 0; i < Math.Min(255, Main.maxNetPlayers); i++)
                     if (i != hostSlot && !Netplay.Clients[i].IsConnected() && !Netplay.Clients[i].IsActive && !Netplay.Clients[i].PendingTermination) { slot = i; break; }
                 if (slot < 0) { socket.Close(); continue; }
-                Netplay.Clients[slot].Reset();
-                Netplay.Clients[slot].Socket = socket;
+                AttachAcceptedPeer(NetMessage.buffer, Netplay.Clients, slot, socket);
             }
             int connected = 0;
             for (int i = 0; i < 256; i++)
@@ -357,17 +349,60 @@ internal static class HostSession
                         client.State = 0;
                         NetMessage.SyncDisconnectedPlayer(i);
                         client.Reset();
+                        ReleasePeerReadBuffer(client);
+                        NetMessage.buffer[i]?.Reset();
                         Main.countsAsHostForGameplay[i] = false;
                     }
+                    continue;
                 }
-                else if (client.IsConnected()) { client.Update(); connected++; }
+                else if (client.IsConnected())
+                {
+                    try
+                    {
+                        client.Update();
+                        connected++;
+                    }
+                    catch (Exception peerEx)
+                    {
+                        Patcher.Log($"Peer {i} update failed; disconnecting peer.", peerEx);
+                        terminate(client, "Connection error");
+                        client.PendingTerminationApproved = true;
+                        NetMessage.buffer[i]?.Reset();
+                        continue;
+                    }
+                }
                 else if (client.IsActive)
                 {
                     terminate(client, "Connection lost");
                     client.PendingTerminationApproved = true;
+                    continue;
                 }
-                if (NetMessage.buffer[i].checkBytes)
-                    NetMessage.CheckBytes(i);
+                else if (client.Socket != null || client.ReadBuffer != null || client.State != 0)
+                {
+                    // Peer disconnected before completing handshake (IsActive is still false);
+                    // reclaim its socket and 64 KiB read buffer immediately.
+                    try { client.Socket?.Close(); } catch { }
+                    client.State = 0;
+                    client.Reset();
+                    ReleasePeerReadBuffer(client);
+                    NetMessage.buffer[i]?.Reset();
+                    Main.countsAsHostForGameplay[i] = false;
+                    continue;
+                }
+                if (NetMessage.buffer[i]?.checkBytes == true)
+                {
+                    try
+                    {
+                        NetMessage.CheckBytes(i);
+                    }
+                    catch (Exception packetEx)
+                    {
+                        Patcher.Log($"Peer {i} packet processing failed; disconnecting peer.", packetEx);
+                        terminate(client, "Packet error");
+                        client.PendingTerminationApproved = true;
+                        NetMessage.buffer[i]?.Reset();
+                    }
+                }
             }
             Netplay.HasClients = connected > 0;
             syncFrame++;
@@ -392,6 +427,80 @@ internal static class HostSession
         }
     }
 
+    internal static void PrepareHostSlots(
+        ref MessageBuffer[] buffers,
+        ref RemoteClient[] clients,
+        int hostSlotIndex,
+        int maxPlayerSlots,
+        Action<RemoteClient> resetClient = null)
+    {
+        Action<RemoteClient> doReset = resetClient ?? (static c => c.Reset());
+        int activeLimit = Math.Clamp(maxPlayerSlots, 1, 255);
+        if (buffers == null || buffers.Length < 257)
+            buffers = new MessageBuffer[257];
+        for (int i = 0; i < 257; i++)
+        {
+            bool needed = i < activeLimit || i == hostSlotIndex || i == 256;
+            MessageBuffer existing = buffers[i];
+            if (existing != null)
+            {
+                existing.whoAmI = i;
+                if (needed || IsBufferDirty(existing))
+                    existing.Reset();
+            }
+            else if (needed)
+            {
+                buffers[i] = new MessageBuffer { whoAmI = i };
+            }
+        }
+
+        if (clients == null || clients.Length < 256)
+            clients = new RemoteClient[256];
+        for (int i = 0; i < 256; i++)
+        {
+            // Id must precede Reset; otherwise every Reset replaces player zero.
+            RemoteClient client = clients[i] ??= new RemoteClient();
+            client.Id = i;
+            client.ReadBuffer = null;
+            if (i != hostSlotIndex)
+            {
+                bool hasState = client.IsActive || client.State != 0 || client.PendingTermination || client.Socket != null;
+                if (buffers[i] != null || hasState)
+                {
+                    buffers[i] ??= new MessageBuffer { whoAmI = i };
+                    doReset(client);
+                }
+                ReleasePeerReadBuffer(client);
+            }
+        }
+    }
+
+    internal static void AttachAcceptedPeer(
+        MessageBuffer[] buffers,
+        RemoteClient[] clients,
+        int slot,
+        ISocket socket,
+        Action<RemoteClient> resetClient = null)
+    {
+        MessageBuffer buf = buffers[slot] ??= new MessageBuffer { whoAmI = slot };
+        buf.whoAmI = slot;
+        RemoteClient peer = clients[slot];
+        (resetClient ?? (static c => c.Reset()))(peer);
+        peer.ReadBuffer = new byte[ushort.MaxValue];
+        peer.Socket = socket;
+    }
+
+    internal static void ReleasePeerReadBuffer(RemoteClient client)
+    {
+        if (client == null)
+            return;
+        client.ReadBuffer = null;
+        client.Socket = null;
+    }
+
+    private static bool IsBufferDirty(MessageBuffer buffer) =>
+        buffer.totalData != 0 || buffer.checkBytes || buffer.writeLocked || buffer.broadcast;
+
     private static void FillHostSections()
     {
         bool[,] sections = Netplay.Clients[hostSlot].TileSections;
@@ -407,8 +516,6 @@ internal static class HostSession
 
     private sealed class Snapshot
     {
-        internal readonly RemoteClient[] Clients = Netplay.Clients;
-        private readonly MessageBuffer[] buffers = NetMessage.buffer;
         private readonly Player[] players = (Player[])Main.player.Clone();
         private readonly Player clientPlayer = Main.clientPlayer;
         private readonly int localPlayer = Main.myPlayer;
@@ -425,10 +532,34 @@ internal static class HostSession
         private readonly bool[] hostFlags = (bool[])Main.countsAsHostForGameplay.Clone();
         private readonly object netMods = NetworkMods.GetValue(null);
         private readonly (Mod Mod, object ID)[] modIDs = ModLoader.Mods.Select(mod => (mod, ModNetworkID.GetValue(mod))).ToArray();
-        internal void Restore()
+        internal void Restore(int hostSlotIndex, bool resetClients)
         {
-            Netplay.Clients = Clients;
-            NetMessage.buffer = buffers;
+            if (resetClients && Netplay.Clients != null)
+            {
+                for (int i = 0; i < Netplay.Clients.Length; i++)
+                {
+                    RemoteClient client = Netplay.Clients[i];
+                    if (client == null)
+                        continue;
+                    if (i == hostSlotIndex || client.IsActive || client.State != 0 || client.PendingTermination || client.Socket != null || client.ReadBuffer != null)
+                    {
+                        client.Socket = null;
+                        client.ReadBuffer = null;
+                        client.IsActive = false;
+                        client.State = 0;
+                        client.PendingTerminationApproved = false;
+                    }
+                }
+            }
+            if (NetMessage.buffer != null)
+            {
+                for (int i = 0; i < NetMessage.buffer.Length; i++)
+                {
+                    MessageBuffer buf = NetMessage.buffer[i];
+                    if (buf != null && IsBufferDirty(buf))
+                        buf.Reset();
+                }
+            }
             Array.Copy(players, Main.player, players.Length);
             Main.clientPlayer = clientPlayer;
             Main.myPlayer = localPlayer;

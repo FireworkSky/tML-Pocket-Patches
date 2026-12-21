@@ -78,6 +78,7 @@ internal static partial class CalamityPerfPatch
     internal static bool IsPixelationHookActive => _pixelationHookActive;
 
     // ---- GeneralParticleHandler state ----
+    private static readonly object ParticleSyncLock = new();
     private static Func<IList?>? _getActiveParticles;
     private static Func<IList?>? _getParticlesToKill;
     private static Func<IDictionary?>? _getSpawnNextFrame;
@@ -90,10 +91,17 @@ internal static partial class CalamityPerfPatch
     private static Action<object, Effect>? _prepareCustomShader;
     private static Func<object, int>? _getParticleDrawLayer;
     private static Func<object, bool>? _stepAndCheckParticleDead;
+    private static Type? _cachedQueueClearType;
+    private static Action<object>? _cachedQueueClear;
+    private static readonly Dictionary<Type, Action<object>?> QueueClearCache = new();
     private static Action<Action<Matrix>, int, BlendState?>? _addPixelatedDrawer;
     private static readonly HashSet<object> DeadParticlesSet = new(ReferenceEqualityComparer.Instance);
     private static readonly HashSet<object> KillParticlesSet = new(ReferenceEqualityComparer.Instance);
     private static readonly List<object> DeadCollectionCleanupScratch = new(16);
+    private static readonly List<(BlendState Blend, IList List)> DrawBlendScratch = new(4);
+    private static bool _drawBlendScratchInUse;
+    private static readonly List<(Effect Effect, BlendState Blend, IList List)> DrawShaderScratch = new(8);
+    private static bool _drawShaderScratchInUse;
 
     // ---- MetaballManager state ----
     private static IList? _metaballsList;
@@ -216,10 +224,17 @@ internal static partial class CalamityPerfPatch
         _prepareCustomShader = null;
         _getParticleDrawLayer = null;
         _stepAndCheckParticleDead = null;
+        _cachedQueueClearType = null;
+        _cachedQueueClear = null;
+        QueueClearCache.Clear();
         _addPixelatedDrawer = null;
         DeadParticlesSet.Clear();
         KillParticlesSet.Clear();
         DeadCollectionCleanupScratch.Clear();
+        DrawBlendScratch.Clear();
+        _drawBlendScratchInUse = false;
+        DrawShaderScratch.Clear();
+        _drawShaderScratchInUse = false;
 
         _metaballsList = null;
         _getMetaballAnythingToDraw = null;

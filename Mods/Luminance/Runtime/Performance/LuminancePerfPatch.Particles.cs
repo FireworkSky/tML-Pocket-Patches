@@ -101,6 +101,14 @@ internal static partial class LuminancePerfPatch
 
     private static void OnParticlePostUpdateDusts(Action<object> orig, object self)
     {
+        lock (ParticleSyncLock)
+        {
+            OnParticlePostUpdateDustsCore(orig, self);
+        }
+    }
+
+    private static void OnParticlePostUpdateDustsCore(Action<object> orig, object self)
+    {
         IList? active = _activeParticles;
         if (active is null || active.Count == 0)
         {
@@ -208,45 +216,78 @@ internal static partial class LuminancePerfPatch
 
         SpriteBatch sb = Main.spriteBatch;
         IDictionary? byBlend = _drawCollectionsByBlend;
-        if (byBlend is not null)
+        ParticleDrawSnapshot.Clear();
+        ManualRendererSnapshot.Clear();
+        lock (ParticleSyncLock)
+        {
+            if (byBlend is not null)
+            {
+                try
+                {
+                    foreach (DictionaryEntry entry in byBlend)
+                    {
+                        if (entry.Key is not null && entry.Value is IList list && list.Count > 0)
+                        {
+                            int slot = ParticleDrawSnapshot.Count;
+                            if (slot == ParticleBuffers.Count) ParticleBuffers.Add(new ArrayList(list.Count));
+                            CopyParticleBucket(list, ParticleBuffers[slot]);
+                            ParticleDrawSnapshot.Add((entry.Key, ParticleBuffers[slot]));
+                        }
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                    ParticleDrawSnapshot.Clear();
+                }
+            }
+
+            if (_manualRenderers is not null)
+            {
+                foreach (DictionaryEntry entry in _manualRenderers)
+                {
+                    if (entry.Value is not null) ManualRendererSnapshot.Add(entry.Value);
+                }
+            }
+        }
+
+        if (ParticleDrawSnapshot.Count > 0)
         {
             Action<object, SpriteBatch> drawP = _drawParticle!;
             Matrix transform = Main.GameViewMatrix.TransformationMatrix;
-            foreach (DictionaryEntry entry in byBlend)
+            for (int snapshotIndex = 0; snapshotIndex < ParticleDrawSnapshot.Count; snapshotIndex++)
             {
-                if (entry.Value is not IList list || list.Count == 0)
-                {
-                    continue;
-                }
+                (object key, IList list) = ParticleDrawSnapshot[snapshotIndex];
 
                 sb.Begin(
                     SpriteSortMode.Deferred,
-                    (BlendState)entry.Key,
+                    (BlendState)key,
                     Main.DefaultSamplerState,
                     DepthStencilState.None,
                     Main.Rasterizer,
                     null,
                     transform);
-                int count = list.Count;
-                for (int i = 0; i < count; i++)
+                try
                 {
-                    drawP(list[i]!, sb);
+                    int count = list.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        drawP(list[i]!, sb);
+                    }
                 }
-
-                sb.End();
+                finally
+                {
+                    sb.End();
+                }
             }
         }
 
-        IDictionary? manual = _manualRenderers;
-        if (manual is not null && manual.Count > 0)
+        // Manual renderers read their own mutable Particles lists directly.
+        lock (ParticleSyncLock)
         {
             Action<object> renderManual = _manualRendererRender!;
-            foreach (DictionaryEntry entry in manual)
+            for (int i = 0; i < ManualRendererSnapshot.Count; i++)
             {
-                if (entry.Value is not null)
-                {
-                    renderManual(entry.Value);
-                }
+                renderManual(ManualRendererSnapshot[i]);
             }
         }
 
@@ -277,45 +318,61 @@ internal static partial class LuminancePerfPatch
                     Main.Rasterizer,
                     null,
                     Main.GameViewMatrix.TransformationMatrix);
-                for (int i = 0; i < mCount; i++)
+                try
                 {
-                    object? m = metaballs[i];
-                    if (m is not null && _getMetaballShouldRender(m) && !_getMetaballDrawnManually(m))
+                    for (int i = 0; i < mCount; i++)
                     {
-                        _metaballRenderLayerWithShader(m);
+                        object? m = metaballs[i];
+                        if (m is not null && _getMetaballShouldRender(m) && !_getMetaballDrawnManually(m))
+                        {
+                            _metaballRenderLayerWithShader(m);
+                        }
                     }
                 }
-
-                sb.End();
+                finally
+                {
+                    sb.End();
+                }
             }
         }
     }
 
     private static void OnParticleWorldUnload(Action<object> orig, object self)
     {
-        orig(self);
-        if (_manualDrawCollections is not null)
+        lock (ParticleSyncLock)
         {
-            foreach (DictionaryEntry entry in _manualDrawCollections)
+            orig(self);
+            if (_manualDrawCollections is not null)
             {
-                (entry.Value as IList)?.Clear();
+                foreach (DictionaryEntry entry in _manualDrawCollections)
+                {
+                    (entry.Value as IList)?.Clear();
+                }
             }
-        }
 
-        if (_manualRenderers is not null)
-        {
-            foreach (DictionaryEntry entry in _manualRenderers)
+            if (_manualRenderers is not null)
             {
-                if (entry.Value is null) continue;
-                FieldInfo? particlesField = entry.Value.GetType().GetField("Particles", AnyFlags);
-                (particlesField?.GetValue(entry.Value) as IList)?.Clear();
+                foreach (DictionaryEntry entry in _manualRenderers)
+                {
+                    if (entry.Value is null) continue;
+                    FieldInfo? particlesField = entry.Value.GetType().GetField("Particles", AnyFlags);
+                    (particlesField?.GetValue(entry.Value) as IList)?.Clear();
+                }
             }
-        }
 
-        _particleEvictHint = 0;
+            _particleEvictHint = 0;
+        }
     }
 
     private static object OnParticleSpawn(Func<object, object> orig, object self)
+    {
+        lock (ParticleSyncLock)
+        {
+            return OnParticleSpawnCore(orig, self);
+        }
+    }
+
+    private static object OnParticleSpawnCore(Func<object, object> orig, object self)
     {
         if (Main.dedServ)
         {

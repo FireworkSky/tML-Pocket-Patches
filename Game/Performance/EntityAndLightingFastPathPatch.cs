@@ -32,8 +32,7 @@ namespace MobileLauncher.Patches.Performance;
 /// texture/lighting/mod draw callbacks.</item>
 /// <item><c>#42 LightingEngine.AddLight</c>: drops sub-visible (&lt;=0.0185f) and far-offscreen
 /// dynamic light emissions before appending to <c>_perFrameLights</c>.</item>
-/// <item><c>#64 Main.DrawProjectiles</c>: buckets dyed minions/pets/grapples by desired shader ID
-/// so interleaved dyed &amp; undyed projectiles stop thrashing <see cref="SpriteBatch"/> Begin/End.</item>
+/// <item><c>#64 Main.DrawProjectiles</c>: draws projectiles in index order.</item>
 /// </list>
 /// </summary>
 internal static class EntityAndLightingFastPathPatch
@@ -63,20 +62,30 @@ internal static class EntityAndLightingFastPathPatch
     private sealed class WaveGenBox
     {
         public long Generation;
+        public WaveGenBox? Owner;
     }
 
     private static readonly ConditionalWeakTable<Texture2D, WaveGenBox> WaveTextureGens = new();
-    private static long _waveMaskGeneration;
+    private static readonly ConditionalWeakTable<LiquidRenderer, WaveGenBox> WaveRendererGens = new();
 
     // ---- #32 & #64 Main delegates ----
     private static DrawItemDelegate? _drawItem;
     private static DrawProjDelegate? _drawProj;
-    private static readonly int[] ShadedProjIndices = new int[1000];
-    private static readonly int[] ShadedProjShaders = new int[1000];
+    private static readonly ConditionalWeakTable<Type, StrongBox<bool>> CustomItemDraw = new();
+
+    internal static bool OverridesWorldDraw(Type type) => CustomItemDraw.GetValue(type, static t =>
+    {
+        MethodInfo? draw = t.GetMethod(nameof(ModItem.PreDrawInWorld), [typeof(SpriteBatch), typeof(Color),
+            typeof(Color), typeof(float).MakeByRefType(), typeof(float).MakeByRefType(), typeof(int)]);
+        return new StrongBox<bool>(draw?.DeclaringType != typeof(ModItem) &&
+            draw?.GetBaseDefinition().DeclaringType == typeof(ModItem));
+    }).Value;
 
     // ---- #42 LightingEngine accessors ----
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeProcessedArea")]
     private static extern ref Rectangle LightingActiveAreaRef(LightingEngine engine);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_workingProcessedArea")]
+    private static extern ref Rectangle LightingWorkingAreaRef(LightingEngine engine);
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
@@ -91,7 +100,7 @@ internal static class EntityAndLightingFastPathPatch
         bool waveOk = TryInstallWaveMaskGate(created, order);
         bool itemsOk = TryInstallDrawItemsCull(created, order);
         bool lightOk = TryInstallAddLightCull(created, order);
-        bool projOk = TryInstallDrawProjectilesBucket(created, order);
+        bool projOk = TryInstallDrawProjectiles(created, order);
 
         if (created.Count > 0)
         {
@@ -102,7 +111,7 @@ internal static class EntityAndLightingFastPathPatch
                 $"waveMaskGate={(waveOk ? "on" : "off")}, " +
                 $"itemCull={(itemsOk ? "on" : "off")}, " +
                 $"addLightCull={(lightOk ? "on" : "off")}, " +
-                $"projShaderBucket={(projOk ? "on" : "off")}.");
+                $"projectileOrder={(projOk ? "on" : "off")}.");
         }
 
         return created;
@@ -335,20 +344,25 @@ internal static class EntityAndLightingFastPathPatch
 
     private static void OnLiquidPrepareDraw(PrepareDrawOrig orig, LiquidRenderer self, Rectangle drawArea)
     {
+        long runBefore = EngineFastPathPatch.LiquidPrepareRunCount;
         orig(self, drawArea);
-        _waveMaskGeneration++;
+        if (!EngineFastPathPatch.LiquidPrepareHookActive || EngineFastPathPatch.LiquidPrepareRunCount != runBefore)
+        {
+            WaveRendererGens.GetOrCreateValue(self).Generation++;
+        }
     }
 
     private static void OnSetWaveMaskData(SetWaveMaskDataOrig orig, LiquidRenderer self, ref Texture2D texture)
     {
-        long gen = _waveMaskGeneration;
+        WaveGenBox renderer = WaveRendererGens.GetOrCreateValue(self);
+        long gen = renderer.Generation;
         if (gen > 0 && texture is not null && !texture.IsDisposed)
         {
             Rectangle area = self.GetCachedDrawArea();
             if (texture.Width >= area.Height && texture.Height >= area.Width)
             {
                 WaveGenBox box = WaveTextureGens.GetOrCreateValue(texture);
-                if (box.Generation == gen)
+                if (box.Owner == renderer && box.Generation == gen)
                 {
                     return;
                 }
@@ -358,7 +372,9 @@ internal static class EntityAndLightingFastPathPatch
         orig(self, ref texture);
         if (texture is not null && !texture.IsDisposed)
         {
-            WaveTextureGens.GetOrCreateValue(texture).Generation = gen;
+            WaveGenBox box = WaveTextureGens.GetOrCreateValue(texture);
+            box.Owner = renderer;
+            box.Generation = gen;
         }
     }
 
@@ -397,6 +413,56 @@ internal static class EntityAndLightingFastPathPatch
         }
     }
 
+    internal static void ComputeZoomedItemCullBounds(
+        Vector2 screenPos,
+        int screenWidth,
+        int screenHeight,
+        Vector2? cameraScaledPos,
+        Vector2? cameraScaledSize,
+        Vector2 zoom,
+        float padding,
+        out float minX,
+        out float minY,
+        out float maxX,
+        out float maxY)
+    {
+        float left = screenPos.X;
+        float top = screenPos.Y;
+        float right = left + screenWidth;
+        float bottom = top + screenHeight;
+
+        if (cameraScaledPos is { } sp && cameraScaledSize is { } ss && ss.X > 0f && ss.Y > 0f)
+        {
+            if (sp.X < left) left = sp.X;
+            if (sp.Y < top) top = sp.Y;
+            if (sp.X + ss.X > right) right = sp.X + ss.X;
+            if (sp.Y + ss.Y > bottom) bottom = sp.Y + ss.Y;
+        }
+
+        if (zoom.X > 0.05f && zoom.X < 1f)
+        {
+            float extraX = screenWidth * (1f / zoom.X - 1f) * 0.5f;
+            float zLeft = screenPos.X - extraX;
+            float zRight = screenPos.X + screenWidth + extraX;
+            if (zLeft < left) left = zLeft;
+            if (zRight > right) right = zRight;
+        }
+
+        if (zoom.Y > 0.05f && zoom.Y < 1f)
+        {
+            float extraY = screenHeight * (1f / zoom.Y - 1f) * 0.5f;
+            float zTop = screenPos.Y - extraY;
+            float zBottom = screenPos.Y + screenHeight + extraY;
+            if (zTop < top) top = zTop;
+            if (zBottom > bottom) bottom = zBottom;
+        }
+
+        minX = left - padding;
+        minY = top - padding;
+        maxX = right + padding;
+        maxY = bottom + padding;
+    }
+
     private static bool TryFastDrawItems(Main self)
     {
         DrawItemDelegate? drawItem = _drawItem;
@@ -405,42 +471,43 @@ internal static class EntityAndLightingFastPathPatch
             return false;
         }
 
-        Vector2 screenPos = Main.screenPosition;
-        float left = screenPos.X;
-        float top = screenPos.Y;
-        float right = left + Main.screenWidth;
-        float bottom = top + Main.screenHeight;
-        if (Main.Camera is not null)
+        Item[]? items = Main.item;
+        if (items is null)
         {
-            Vector2 sp = Main.Camera.ScaledPosition;
-            Vector2 ss = Main.Camera.ScaledSize;
-            if (ss.X > 0f && ss.Y > 0f)
-            {
-                if (sp.X < left) left = sp.X;
-                if (sp.Y < top) top = sp.Y;
-                if (sp.X + ss.X > right) right = sp.X + ss.X;
-                if (sp.Y + ss.Y > bottom) bottom = sp.Y + ss.Y;
-            }
+            return false;
         }
 
-        float minX = left - ItemCullPaddingPx;
-        float minY = top - ItemCullPaddingPx;
-        float maxX = right + ItemCullPaddingPx;
-        float maxY = bottom + ItemCullPaddingPx;
+        Vector2? cameraPos = Main.Camera is not null ? Main.Camera.ScaledPosition : null;
+        Vector2? cameraSize = Main.Camera is not null ? Main.Camera.ScaledSize : null;
+        Vector2 zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        ComputeZoomedItemCullBounds(
+            Main.screenPosition,
+            Main.screenWidth,
+            Main.screenHeight,
+            cameraPos,
+            cameraSize,
+            zoom,
+            ItemCullPaddingPx,
+            out float minX,
+            out float minY,
+            out float maxX,
+            out float maxY);
 
-        Item[] items = Main.item;
-        for (int i = 0; i < 400; i++)
+        int limit = Math.Min(Main.maxItems, items.Length);
+        for (int i = 0; i < limit; i++)
         {
             Item item = items[i];
-            if (!item.active || item.IsAir)
+            if (item is null || !item.active || item.IsAir)
             {
                 continue;
             }
 
-            if (item.position.X + item.width < minX ||
-                item.position.X > maxX ||
-                item.position.Y + item.height < minY ||
-                item.position.Y > maxY)
+            bool customWorldDraw = item.ModItem is not null &&
+                OverridesWorldDraw(item.ModItem.GetType());
+            float itemWidth = Math.Max(1f, item.width * Math.Max(1f, item.scale));
+            float itemHeight = Math.Max(1f, item.height * Math.Max(1f, item.scale));
+            if (!customWorldDraw && (item.position.X + itemWidth < minX ||
+                item.position.X > maxX || item.position.Y + itemHeight < minY || item.position.Y > maxY))
             {
                 continue;
             }
@@ -505,7 +572,16 @@ internal static class EntityAndLightingFastPathPatch
 
     private static void OnAddLight(AddLightOrig orig, LightingEngine self, int x, int y, Vector3 color)
     {
-        if (ShouldRejectLight(x, y, color, LightingActiveAreaRef(self)))
+        Rectangle active = LightingActiveAreaRef(self);
+        Rectangle working = LightingWorkingAreaRef(self);
+        Rectangle live = default;
+        if (ParticleBudgetPatch.TryGetViewport(out float left, out float top, out float width, out float height))
+        {
+            live = new Rectangle((int)MathF.Floor(left / 16f), (int)MathF.Floor(top / 16f),
+                (int)MathF.Ceiling(width / 16f) + 1, (int)MathF.Ceiling(height / 16f) + 1);
+        }
+        Rectangle union = UnionLightAreas(UnionLightAreas(active, working), live);
+        if (ShouldRejectLight(x, y, color, union))
         {
             return;
         }
@@ -513,11 +589,22 @@ internal static class EntityAndLightingFastPathPatch
         orig(self, x, y, color);
     }
 
+    internal static Rectangle UnionLightAreas(Rectangle a, Rectangle b)
+    {
+        if (a.Width <= 0 || a.Height <= 0) return b;
+        if (b.Width <= 0 || b.Height <= 0) return a;
+        int left = Math.Min(a.Left, b.Left);
+        int top = Math.Min(a.Top, b.Top);
+        int right = Math.Max(a.Right, b.Right);
+        int bottom = Math.Max(a.Bottom, b.Bottom);
+        return new Rectangle(left, top, right - left, bottom - top);
+    }
+
     // =========================================================================
-    // #64: Main.DrawProjectiles shader bucketing for dyed minions/pets/grapples
+    // #64: Main.DrawProjectiles in vanilla index order
     // =========================================================================
 
-    private static bool TryInstallDrawProjectilesBucket(List<IDisposable> created, DetourConfig order)
+    private static bool TryInstallDrawProjectiles(List<IDisposable> created, DetourConfig order)
     {
         try
         {
@@ -544,7 +631,7 @@ internal static class EntityAndLightingFastPathPatch
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[MobilePerfEntityLight] projShaderBucket skipped: {ex.Message}");
+            Console.WriteLine($"[MobilePerfEntityLight] projectileOrder skipped: {ex.Message}");
             return false;
         }
     }
@@ -556,7 +643,9 @@ internal static class EntityAndLightingFastPathPatch
         {
             return false;
         }
-
+        // Preserve vanilla projectile index order. Shader bucketing is unsafe
+        // because dyed and undyed projectiles can overlap, and the old scratch
+        // arrays silently capped worlds at 1000 projectiles.
         PlayerInput.SetZoom_MouseInWorld();
         Main.spriteBatch.Begin(
             SpriteSortMode.Deferred,
@@ -572,9 +661,7 @@ internal static class EntityAndLightingFastPathPatch
 
         Projectile[] projectiles = Main.projectile;
         bool ignoreErrors = Main.ignoreErrors;
-        int shadedCount = 0;
-
-        int projLimit = Math.Min(Main.maxProjectiles, Math.Min(projectiles.Length, ShadedProjIndices.Length));
+        int projLimit = Math.Min(Main.maxProjectiles, projectiles.Length);
         for (int i = 0; i < projLimit; i++)
         {
             Projectile p = projectiles[i];
@@ -582,42 +669,7 @@ internal static class EntityAndLightingFastPathPatch
             {
                 continue;
             }
-
-            int shader = Main.GetProjectileDesiredShader(p);
-            if (shader != 0)
-            {
-                ShadedProjIndices[shadedCount] = i;
-                ShadedProjShaders[shadedCount] = shader;
-                shadedCount++;
-                continue;
-            }
-
             DrawOneProjectile(self, drawProj, projectiles, i, ignoreErrors);
-        }
-
-        if (shadedCount > 1)
-        {
-            // Stable insertion sort by shader ID (typically <30 dyed minions/pets/grapples).
-            for (int i = 1; i < shadedCount; i++)
-            {
-                int idxKey = ShadedProjIndices[i];
-                int shaderKey = ShadedProjShaders[i];
-                int j = i - 1;
-                while (j >= 0 && ShadedProjShaders[j] > shaderKey)
-                {
-                    ShadedProjIndices[j + 1] = ShadedProjIndices[j];
-                    ShadedProjShaders[j + 1] = ShadedProjShaders[j];
-                    j--;
-                }
-
-                ShadedProjIndices[j + 1] = idxKey;
-                ShadedProjShaders[j + 1] = shaderKey;
-            }
-        }
-
-        for (int i = 0; i < shadedCount; i++)
-        {
-            DrawOneProjectile(self, drawProj, projectiles, ShadedProjIndices[i], ignoreErrors);
         }
 
         Main.CurrentDrawnEntity = null;
@@ -657,7 +709,6 @@ internal static class EntityAndLightingFastPathPatch
 
     private static void ResetState()
     {
-        _waveMaskGeneration = 0;
         _firstFreeDustHint = 0;
     }
 

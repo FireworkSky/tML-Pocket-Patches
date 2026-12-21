@@ -60,7 +60,7 @@ internal static partial class LuminancePerfPatch
                     customDict[enumKey] = new Queue<Action>();
                 }
 
-                _pixelActionQueues[i] = customDict[enumKey] as Queue<Action>;
+                PixelLayerKeys[i] = enumKey;
             }
 
             _pixelRendererInterface = ifaceType;
@@ -149,52 +149,56 @@ internal static partial class LuminancePerfPatch
             }
         }
 
+        GraphicsDevice gd = Main.instance.GraphicsDevice;
+        RenderTargetBinding[]? saved = DeviceRenderTargetCountRef(gd) > 0 ? gd.GetRenderTargets() : null;
         bool swappedAny = false;
         _setPixelCurrentlyRendering!(true);
         try
         {
-            swappedAny |= DrawPixelLayerIfNonEmpty(0, _getPixelTargetBeforeNpcs!(), PixelLayerLists[0], _pixelActionQueues[0], renderPrim, getRt);
-            swappedAny |= DrawPixelLayerIfNonEmpty(1, _getPixelTargetAfterNpcs!(), PixelLayerLists[1], _pixelActionQueues[1], renderPrim, getRt);
-            swappedAny |= DrawPixelLayerIfNonEmpty(2, _getPixelTargetBeforeProjs!(), PixelLayerLists[2], _pixelActionQueues[2], renderPrim, getRt);
-            swappedAny |= DrawPixelLayerIfNonEmpty(3, _getPixelTargetAfterProjs!(), PixelLayerLists[3], _pixelActionQueues[3], renderPrim, getRt);
+            DrawPixelLayerIfNonEmpty(0, _getPixelTargetBeforeNpcs!(), PixelLayerLists[0], _pixelCustomActions?[PixelLayerKeys[0]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
+            DrawPixelLayerIfNonEmpty(1, _getPixelTargetAfterNpcs!(), PixelLayerLists[1], _pixelCustomActions?[PixelLayerKeys[1]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
+            DrawPixelLayerIfNonEmpty(2, _getPixelTargetBeforeProjs!(), PixelLayerLists[2], _pixelCustomActions?[PixelLayerKeys[2]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
+            DrawPixelLayerIfNonEmpty(3, _getPixelTargetAfterProjs!(), PixelLayerLists[3], _pixelCustomActions?[PixelLayerKeys[3]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
         }
         finally
         {
+            _setPixelCurrentlyRendering(false);
             if (swappedAny)
             {
-                Main.instance.GraphicsDevice.SetRenderTarget(null);
+                if (saved is null) gd.SetRenderTarget(null);
+                else gd.SetRenderTargets(saved);
             }
-
-            _setPixelCurrentlyRendering(false);
         }
 
         checkOrig();
     }
 
-    private static bool DrawPixelLayerIfNonEmpty(
+    private static void DrawPixelLayerIfNonEmpty(
         int layerIdx,
         object? managedRt,
         List<object> renderers,
         Queue<Action>? manualQueue,
         Action<object, SpriteBatch> renderPrim,
-        Func<object, RenderTarget2D> getRt)
+        Func<object, RenderTarget2D> getRt,
+        ref bool swappedAny)
     {
+        PixelLayerHasContent[layerIdx] = false;
         int rCount = renderers.Count;
         int qCount = manualQueue?.Count ?? 0;
         if (rCount == 0 && qCount == 0)
         {
-            PixelLayerHasContent[layerIdx] = false;
-            return false;
+            return;
         }
 
         if (managedRt is null)
         {
-            PixelLayerHasContent[layerIdx] = false;
-            return false;
+            return;
         }
 
-        RenderTarget2D rt = getRt(managedRt);
+        RenderTarget2D? rt = getRt(managedRt);
+        if (rt is null || rt.IsDisposed || rt.IsContentLost) return;
         GraphicsDevice gd = Main.graphics.GraphicsDevice;
+        swappedAny = true;
         gd.SetRenderTarget(rt);
         gd.Clear(Color.Transparent);
 
@@ -207,27 +211,23 @@ internal static partial class LuminancePerfPatch
             Main.Rasterizer,
             null);
 
-        for (int i = 0; i < rCount; i++)
+        try
         {
-            renderPrim(renderers[i], sb);
+            for (int i = 0; i < rCount; i++)
+                renderPrim(renderers[i], sb);
+            if (manualQueue is not null)
+                while (manualQueue.TryDequeue(out Action? act)) act();
         }
-
-        if (manualQueue is not null)
+        finally
         {
-            while (manualQueue.TryDequeue(out Action? act))
-            {
-                act();
-            }
+            sb.End();
         }
-
-        sb.End();
         PixelLayerHasContent[layerIdx] = true;
-        return true;
     }
 
     private static void OnPixelDrawTargetScaled(Action<object> orig, object target)
     {
-        if (target is null)
+        if (target is null || _getManagedRtTarget?.Invoke(target) is not { IsDisposed: false, IsContentLost: false })
         {
             return;
         }

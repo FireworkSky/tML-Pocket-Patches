@@ -106,58 +106,69 @@ internal static partial class LuminancePerfPatch
 
         bool swappedAny = false;
         GraphicsDevice gd = Main.graphics.GraphicsDevice;
+        RenderTargetBinding[] savedTargets = gd.GetRenderTargets();
         SpriteBatch sb = Main.spriteBatch;
         Func<object, RenderTarget2D> getRt = _getManagedRtTarget!;
 
-        int count = types.Count;
-        for (int i = 0; i < count; i++)
+        try
         {
-            object? item = types[i];
-            if (item is null || !_getMetaballShouldRender!(item))
+            int count = types.Count;
+            for (int i = 0; i < count; i++)
             {
-                continue;
-            }
-
-            if (!Main.gamePaused)
-            {
-                _metaballUpdate!(item);
-            }
-
-            IList? layers = _getMetaballLayerTargets!(item);
-            if (layers is null || layers.Count == 0)
-            {
-                continue;
-            }
-
-            int layerCount = layers.Count;
-            for (int l = 0; l < layerCount; l++)
-            {
-                object? layerRt = layers[l];
-                if (layerRt is null) continue;
-                gd.SetRenderTarget(getRt(layerRt));
-                gd.Clear(Color.Transparent);
-                swappedAny = true;
-
-                if (!_metaballCustomBegin!(item, sb))
+                object? item = types[i];
+                if (item is null || !_getMetaballShouldRender!(item))
                 {
-                    sb.Begin(
-                        SpriteSortMode.Deferred,
-                        BlendState.AlphaBlend,
-                        Main.DefaultSamplerState,
-                        DepthStencilState.Default,
-                        RasterizerState.CullNone,
-                        null,
-                        Matrix.Identity);
+                    continue;
                 }
 
-                _metaballDrawInstances!(item);
-                sb.End();
+                if (!Main.gamePaused)
+                {
+                    _metaballUpdate!(item);
+                }
+
+                IList? layers = _getMetaballLayerTargets!(item);
+                if (layers is null || layers.Count == 0)
+                {
+                    continue;
+                }
+
+                int layerCount = layers.Count;
+                for (int l = 0; l < layerCount; l++)
+                {
+                    object? layerRt = layers[l];
+                    if (layerRt is null) continue;
+                    RenderTarget2D target = getRt(layerRt);
+                    if (target is null || target.IsDisposed || target.IsContentLost) continue;
+                    swappedAny = true;
+                    gd.SetRenderTarget(target);
+                    gd.Clear(Color.Transparent);
+
+                    if (!_metaballCustomBegin!(item, sb))
+                    {
+                        sb.Begin(
+                            SpriteSortMode.Deferred,
+                            BlendState.AlphaBlend,
+                            Main.DefaultSamplerState,
+                            DepthStencilState.Default,
+                            RasterizerState.CullNone,
+                            null,
+                            Matrix.Identity);
+                    }
+
+                    try
+                    {
+                        _metaballDrawInstances!(item);
+                    }
+                    finally
+                    {
+                        sb.End();
+                    }
+                }
             }
         }
-
-        if (swappedAny)
+        finally
         {
-            Main.instance.GraphicsDevice.SetRenderTarget(null);
+            if (swappedAny) gd.SetRenderTargets(savedTargets);
         }
     }
 
@@ -169,52 +180,43 @@ internal static partial class LuminancePerfPatch
             return;
         }
 
-        Func<object, bool> stepAndKill = _stepAndCheckMetaballDead!;
-        int n = particles.Count;
-        int write = 0;
-        bool mutated = false;
+        UpdateMetaballs(self, particles, _stepAndCheckMetaballDead!);
+    }
+
+    internal static void UpdateMetaballs(object owner, IList particles, Func<object, object, bool> stepAndKill)
+    {
+        int count = particles.Count;
+        // The prefix must remain intact while callbacks run. Newly appended
+        // particles survive untouched and start updating on the next tick.
+        object[] snapshot = System.Buffers.ArrayPool<object>.Shared.Rent(count);
+        bool[]? rented = null;
         try
         {
-            for (int i = 0; i < n; i++)
+            particles.CopyTo(snapshot, 0);
+            Span<bool> dead = count <= 1024 ? stackalloc bool[count] : rented = System.Buffers.ArrayPool<bool>.Shared.Rent(count);
+            for (int i = 0; i < count; i++)
+                dead[i] = snapshot[i] is null || stepAndKill(owner, snapshot[i]);
+
+            if (particles.Count < count) return;
+            for (int i = 0; i < count; i++)
+                if (!ReferenceEquals(particles[i], snapshot[i])) return;
+
+            int write = 0;
+            for (int i = 0; i < particles.Count; i++)
             {
-                if (i >= particles.Count)
-                {
-                    mutated = true;
-                    break;
-                }
-
-                object inst = particles[i]!;
-                // Pass (self, inst) packed via thread-local or dedicated 2-arg delegate — see EmitStepAndCheckMetaballDead.
-                _currentMetaballOwner = self;
-                bool dead = stepAndKill(inst);
-                if (particles.Count != n)
-                {
-                    mutated = true;
-                    break;
-                }
-
-                if (!dead)
-                {
-                    if (write != i) particles[write] = inst;
-                    write++;
-                }
+                if (i < count && dead[i]) continue;
+                if (write != i) particles[write] = particles[i];
+                write++;
             }
+            while (particles.Count > write) particles.RemoveAt(particles.Count - 1);
         }
         finally
         {
-            _currentMetaballOwner = null;
-        }
-
-        if (!mutated)
-        {
-            for (int i = n - 1; i >= write; i--)
-            {
-                particles.RemoveAt(i);
-            }
+            if (rented is not null) System.Buffers.ArrayPool<bool>.Shared.Return(rented);
+            Array.Clear(snapshot, 0, count);
+            System.Buffers.ArrayPool<object>.Shared.Return(snapshot);
         }
     }
-
-    private static object? _currentMetaballOwner;
 
     private static bool CanMetaballUseTightBbox(object metaball)
     {

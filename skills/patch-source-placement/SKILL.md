@@ -5,6 +5,10 @@ description: Choose the C# assembly, folder, namespace and catalog for tML Pocke
 
 # Place a patch in its owning assembly
 
+## Neutral project text
+
+Keep source files, documentation and skills free of tool, model and assistant brand names unless the project requirement explicitly calls for a product name. Use neutral descriptions of workflows and contributors.
+
 Run `git status --short` in this repository. Read [the author guide](../../docs/patch-authoring.md) and find the installer, unload path and matching tests. Preserve existing feature IDs, defaults, version guards, method signatures and disposal order.
 
 | Responsibility | Source and build owner |

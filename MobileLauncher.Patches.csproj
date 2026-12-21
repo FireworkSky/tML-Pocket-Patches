@@ -1,5 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <TargetFramework Condition="'$(TargetFramework)' == ''">net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <AssemblyName>MobileLauncher.Patches</AssemblyName>
     <RootNamespace>MobileLauncher.Patches</RootNamespace>
     <LauncherRoot Condition="'$(LauncherRoot)' == ''">$(MSBuildThisFileDirectory)..\..</LauncherRoot>
@@ -8,13 +11,15 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Remove="Mods/*/Gameplay/**/*.cs;Sdk/**/*.cs;Examples/**/*.cs;Tests/**/*.cs" />
+    <!-- Gameplay adapters are compiled by the launcher, SDK and tests by their own projects. -->
+    <Compile Include="Game/**/*.cs;Runtime/**/*.cs;Mods/*/Runtime/**/*.cs" />
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
       <_Parameter1>MobileLauncher.Patches.Tests</_Parameter1>
     </AssemblyAttribute>
     <ProjectReference Include="Sdk/Pocket.Patches.Abstractions.csproj" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.12.0" PrivateAssets="all" ExcludeAssets="runtime;analyzers" />
     <EmbeddedResource Include="Mods/*/manifest.json" />
+    <EmbeddedResource Include="Localization/messages.json" LogicalName="MobileLauncher.Patches.Messages" />
     <ProjectReference Include="$(LauncherRoot)/managed/MobileLauncher.Bootstrap/MobileLauncher.Bootstrap.csproj" />
     <Reference Include="$(LauncherRoot)/build/game-references/*.dll" Private="false" />
     <Reference Include="$(LauncherRoot)/external/monomod/*.dll" Private="false" />

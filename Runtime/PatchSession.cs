@@ -64,7 +64,7 @@ public sealed class PatchSession : IDisposable
             bridge.SetTargetFrameRate(60);
             FrameRate.Patcher.AttachBridge(bridge, frameCap);
             if (frameCap != 60 && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
-                bridge.ShowToast("高帧率补丁安装失败，已回退为原生帧率");
+                bridge.ShowToast(PatchText.Get("FrameRateFallback"));
             bool enableGcTuning = enabled.Contains("mobile-perf-gc") || IsTruthyEnv("TML_PERF_GC_TUNING");
             if (enableGcTuning && Performance.GcTuningPatch.Initialize(bridge) != 0)
                 Console.WriteLine("[MobilePatches] GC tuning patch initialization failed; continuing with default GC behavior.");

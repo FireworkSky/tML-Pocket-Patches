@@ -17,11 +17,44 @@ internal static class Program
 
     public static int Main()
     {
+        TestAssemblyOwnership();
+        TestLocalizedMessages();
         TestLazyTexturesScanner();
         TestLightingBudgetRestore();
         TestJitTierClassification();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
+    }
+
+    private static void TestLocalizedMessages()
+    {
+        string english = PatchText.Format("en", "RoomOpened", "localhost", 7777);
+        Assert(PatchText.Format(null, "RoomOpened", "localhost", 7777) == english, "Missing language defaults to English.");
+        Assert(PatchText.Format("xx", "RoomOpened", "localhost", 7777) == english, "Unsupported language falls back to English.");
+        foreach (string language in new[] { "zh", "ru", "es", "pt" })
+        {
+            string localized = PatchText.Format(language, "RoomOpened", "localhost", 7777);
+            Assert(localized != english && localized.Contains("localhost") && localized.Contains("7777"),
+                $"Room details must survive translation to {language}.");
+        }
+    }
+
+    private static void TestAssemblyOwnership()
+    {
+        Assembly patches = typeof(PatchSession).Assembly;
+        foreach (string patch in new[] { "LuminancePerfPatch", "CalamityPerfPatch", "InfernumPerfPatch", "NoxusBossPerfPatch" })
+        {
+            Type type = patches.GetType($"MobileLauncher.Patches.Performance.{patch}", throwOnError: true)!;
+            Assert(type.GetMethod("Install", BindingFlags.Static | BindingFlags.NonPublic) != null,
+                $"{patch} must retain its runtime installation entry point.");
+        }
+        Assert(patches.GetType("MobileLauncher.Patches.Performance.PerfFixes.ModPackFixesInnoVault") != null,
+            "The InnoVault fixes must remain in the runtime assembly.");
+        Assert(patches.GetType("MobileJoystick.StargazingTouch") == null, "Gameplay belongs in the launcher assembly.");
+        Assert(patches.GetType("MobileLauncher.Patches.ModTargets.NoxusParticleIndices") != null,
+            "Manifest entries must resolve in the patch runtime.");
+        Assert(patches.GetManifestResourceNames().Contains("MobileLauncher.Patches.Mods.NoxusBoss.manifest.json"),
+            "Bundled mod catalogs must remain embedded.");
     }
 
     private static void TestLazyTexturesScanner()

@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using MobileLauncher.Patches;
 using System;
 using System.Linq.Expressions;
@@ -5,7 +6,6 @@ using System.Reflection;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
-using Microsoft.Xna.Framework.Input.Touch;
 using Mono.Cecil.Cil;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
@@ -722,7 +722,7 @@ public partial class MobileInventorySystem
 			return;
 		}
 
-		TouchCollection touches = MobileTouchInput.GetState();
+		List<MobileTouchContact> touches = MobileTouchInput.GetState();
 
 		// 1. Touch-friendly Magic Storage scrollbar dragging (wider hit-target than the 20px mouse bar).
 		if (magicScrollFinger >= 0) {
@@ -730,12 +730,12 @@ public partial class MobileInventorySystem
 			foreach (var touch in touches) {
 				if (touch.Id != magicScrollFinger) continue;
 				found = true;
-				if (touch.State is TouchLocationState.Released or TouchLocationState.Invalid || magicScrollBar?.Parent == null) {
+				if (touch.State is TouchPhase.Released or TouchPhase.Invalid || magicScrollBar?.Parent == null) {
 					magicScrollFinger = -1;
 					magicScrollState = null;
 					magicScrollBar = null;
 				} else {
-					ApplyMagicScrollbarDrag(MobileJoystickInput.ScaleTouchPosition(touch.Position));
+					ApplyMagicScrollbarDrag(touch.Position);
 				}
 				break;
 			}
@@ -746,8 +746,8 @@ public partial class MobileInventorySystem
 			}
 		} else if (magicDragFinger < 0 && touchId < 0) {
 			foreach (var touch in touches) {
-				if (touch.State != TouchLocationState.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
-				Vector2 pos = MobileJoystickInput.ScaleTouchPosition(touch.Position);
+				if (touch.State != TouchPhase.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
+				Vector2 pos = touch.Position;
 				if (!MobileExternalUiSystem.TryFindMagicStorageScrollbar(pos, out UIState scrollState, out UIElement bar, out float scale)) continue;
 				if (!MobileExternalUiSystem.TryReadMagicScrollbarMetrics(bar, out _, out float viewSize, out float maxViewSize, out bool vertical, out Rectangle handleRect)) continue;
 				magicScrollFinger = touch.Id;
@@ -783,12 +783,12 @@ public partial class MobileInventorySystem
 			foreach (var touch in touches) {
 				if (touch.Id != magicDragFinger) continue;
 				found = true;
-				Vector2 pos = MobileJoystickInput.ScaleTouchPosition(touch.Position);
+				Vector2 pos = touch.Position;
 				magicDragPos = pos;
 				float dragThresholdScale = layout.Scale > 0f ? layout.Scale : 1f;
 				if (!magicDragging && Vector2.DistanceSquared(pos, magicDragStart) >= 64f * dragThresholdScale * dragThresholdScale)
 					magicDragging = true;
-				if (touch.State == TouchLocationState.Released) {
+				if (touch.State == TouchPhase.Released) {
 					if (magicDragging) {
 						magicDragPendingDrop = true;
 						magicDragReleasePos = pos;
@@ -798,7 +798,7 @@ public partial class MobileInventorySystem
 					}
 					magicDragFinger = -1;
 					magicDragging = false;
-				} else if (touch.State == TouchLocationState.Invalid) {
+				} else if (touch.State == TouchPhase.Invalid) {
 					ClearMagicStorageTouch();
 				}
 				break;
@@ -816,8 +816,8 @@ public partial class MobileInventorySystem
 		} else if (!magicDragPendingDrop && touchId < 0 && Main.mouseItem.IsAir
 			&& Main.LocalPlayer.itemAnimation == 0 && Main.LocalPlayer.itemTime == 0) {
 			foreach (var touch in touches) {
-				if (touch.State != TouchLocationState.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
-				Vector2 pos = MobileJoystickInput.ScaleTouchPosition(touch.Position);
+				if (touch.State != TouchPhase.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
+				Vector2 pos = touch.Position;
 				if (!MobileExternalUiSystem.TryGetMagicStorageDragSlot(pos, out UIState dragState, out UIElement slot, out Item stored, out float scale)) continue;
 				magicDragFinger = touch.Id;
 				magicDragState = dragState;

@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Reflection;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
-using Microsoft.Xna.Framework.Input.Touch;
 using MonoMod.RuntimeDetour;
 using ReLogic.Content;
 using Terraria;
@@ -52,7 +51,6 @@ public sealed partial class MobileCalamityUiSystem
 		}
 
 		if (!worldUisSubscribed) {
-			MobileJoystickInput.ReadModContacts += HandleCalamityModContacts;
 			MobileJoystickInput.InputReset += ResetWorldUis;
 			worldUisSubscribed = true;
 		}
@@ -69,7 +67,6 @@ public sealed partial class MobileCalamityUiSystem
 	private static void UnloadWorldUis()
 	{
 		if (worldUisSubscribed) {
-			MobileJoystickInput.ReadModContacts -= HandleCalamityModContacts;
 			MobileJoystickInput.InputReset -= ResetWorldUis;
 			worldUisSubscribed = false;
 		}
@@ -131,7 +128,7 @@ public sealed partial class MobileCalamityUiSystem
 		}
 		for (int i = 0; i < contacts.Count; i++) {
 			var touch = contacts[i];
-			if (touch.Id < 0 || MobileJoystickInput.ButtonOwnsContact(touch.Id) || touch.State != TouchLocationState.Pressed) continue;
+			if (touch.Id < 0 || MobileJoystickInput.ButtonOwnsContact(touch.Id) || touch.State != TouchPhase.Pressed) continue;
 			if (!TryHitExoIcon(touch.Position, out Vector2 center)) continue;
 			exoTouchFinger = touch.Id;
 			pendingExoClick = center;
@@ -190,7 +187,7 @@ public sealed partial class MobileCalamityUiSystem
 		}
 		for (int i = 0; i < contacts.Count; i++) {
 			var touch = contacts[i];
-			if (touch.Id < 0 || MobileJoystickInput.ButtonOwnsContact(touch.Id) || touch.State != TouchLocationState.Pressed) continue;
+			if (touch.Id < 0 || MobileJoystickInput.ButtonOwnsContact(touch.Id) || touch.State != TouchPhase.Pressed) continue;
 			logTouchFinger = touch.Id;
 			pendingLogTap = touch.Position;
 			contacts.RemoveAt(i);

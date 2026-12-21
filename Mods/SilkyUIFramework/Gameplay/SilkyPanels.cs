@@ -270,7 +270,7 @@ public sealed partial class MobileExternalUiSystem
 		int order = -1;
 		var previous = HitSilkyUi(visibleSilkyPanels, point, ref order);
 		var top = HitSilkyUi(drawingSilkyPanels, point, ref order) ?? previous;
-		return top != null && !HitsLegacyView(point, order) && FrontmostModRoot(point) == null ? top : null;
+		return top != null && !SpriteAbove(point, order) && !HitsLegacyView(point, order) && FrontmostModRoot(point) == null ? top : null;
 	}
 
 	private static object HitSilkyUi(List<(object Ui, string Name)> panels, Vector2 point, ref int minLayer)

@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using Microsoft.Xna.Framework.Input;
 using MobileLauncher.Bootstrap.Platform;
 using MobileLauncher.Patches.Compatibility;
 using MobileLauncher.Patches.FrameRate;
@@ -62,7 +63,7 @@ internal static class Program
         TestMpLiquidScanAndAdjTilesCache();
         TestZoomedItemCullBounds();
         TestTileStreamingVelocityRestoreGuard();
-        TestTouchInputFallbackHardwareMouseGuard();
+        TestIndependentPointerSources();
         TestWaveDParticleTelemetryCleanupsAndPresets();
         TestReentrantTextureDisposeGuard();
         TestPresentBackendLabel();
@@ -806,15 +807,40 @@ internal static class Program
             "Dead player must not have pre-freeze velocity restored.");
     }
 
-    private static void TestTouchInputFallbackHardwareMouseGuard()
+    private static void TestIndependentPointerSources()
     {
-        // #38: Android must not latch hardware mouse from raw FNA Mouse.GetState() drift/scroll when nativeHardwareInputActive == false.
-        Assert(!TouchInputPatch.ShouldAcceptFallbackHardwareMouse(isAndroid: true, nativeHardwareInputActive: false, hwAnyButton: false, hwMoved: true, hwScrolled: true),
-            "Android without native hardware device must reject fallback mouse move/scroll.");
-        Assert(TouchInputPatch.ShouldAcceptFallbackHardwareMouse(isAndroid: true, nativeHardwareInputActive: true, hwAnyButton: false, hwMoved: false, hwScrolled: true),
-            "Android with active native hardware device accepts mouse scroll.");
-        Assert(TouchInputPatch.ShouldAcceptFallbackHardwareMouse(isAndroid: false, nativeHardwareInputActive: false, hwAnyButton: false, hwMoved: true, hwScrolled: false),
-            "Non-Android desktop preserves fallback mouse detection.");
+        // #38: a raw FNA move, button or wheel delta must not latch Android hardware mode.
+        var raw = new MouseState(428, 191, 240, ButtonState.Pressed, ButtonState.Pressed,
+            ButtonState.Pressed, ButtonState.Pressed, ButtonState.Pressed);
+        Assert(!default(HardwareMouse).WantsPointer(false), "Drift and virtual wheel events cannot activate hardware.");
+        var desktop = new HardwareMouse(MouseSource.Desktop, 0, 0, 0);
+        Assert(desktop.WantsPointer(false) && desktop.Snapshot(raw, 1, 1, Vector2.One) == raw,
+            "Desktop fallback must preserve native mouse input.");
+        var relative = new HardwareMouse(MouseSource.Relative, 0, 0, 0);
+        Assert(relative.WantsPointer(false) && relative.Snapshot(raw, 1, 1, Vector2.One) == raw,
+            "A captured physical mouse keeps its SDL movement, scroll and buttons.");
+        var hardware = new HardwareMouse(MouseSource.AbsoluteChanged, .25f, .75f, 2 | 4 | 16);
+        var mouse = hardware.Snapshot(raw, 1601, 801, new Vector2(2, 1.5f));
+        Assert(mouse.X == 200 && mouse.Y == 400 && mouse.ScrollWheelValue == 240,
+            "Surface coordinates must be scaled once by vanilla MouseInput.");
+        Assert(mouse.LeftButton == ButtonState.Released && mouse.RightButton == ButtonState.Pressed
+            && mouse.MiddleButton == ButtonState.Pressed && mouse.XButton1 == ButtonState.Released
+            && mouse.XButton2 == ButtonState.Pressed, "Only surface buttons belong to an absolute mouse.");
+        Assert(hardware.WantsPointer(true) && !(hardware with { Source = MouseSource.Absolute }).WantsPointer(true),
+            "A cached mouse position cannot displace controller navigation.");
+        var keyboard = new HardwareMouse(MouseSource.Keyboard, 0, 0, 0);
+        Assert(keyboard.WantsPointer(false) && !keyboard.WantsPointer(true) &&
+            keyboard.Snapshot(raw, 1, 1, Vector2.One) == new MouseState(428, 191, 240, default, default, default, default, default),
+            "A keyboard alone must not replay cached mouse buttons.");
+        var touch = TouchInputPatch.TouchSnapshot(20, 30, 240, true, false);
+        Assert(touch == new MouseState(20, 30, 240, ButtonState.Pressed, default, default, default, default),
+            "A finger must not inherit hardware right, middle or side buttons.");
+        Assert(TouchInputPatch.TouchSnapshot(20, 30, 240, true, true)
+            == new MouseState(20, 30, 240, default, default, ButtonState.Pressed, default, default),
+            "A map right click is isolated from other buttons.");
+        Assert(TouchInputPatch.TouchSnapshot(20, 30, 240, false, false)
+            == new MouseState(20, 30, 240, default, default, default, default, default),
+            "Touch release must release every virtual button.");
     }
 
     private static void TestWaveDParticleTelemetryCleanupsAndPresets()

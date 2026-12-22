@@ -718,7 +718,7 @@ public partial class MobileInventorySystem
 
 	private void UpdateMagicStorageTouch()
 	{
-		if (!Active || MobileTrackpad.Enabled || !Main.hasFocus || dragSource.HasValue || splitSource.HasValue) {
+		if (!Active || !Main.hasFocus || dragSource.HasValue || splitSource.HasValue) {
 			ClearMagicStorageTouch();
 			return;
 		}

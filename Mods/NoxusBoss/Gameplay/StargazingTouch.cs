@@ -27,7 +27,7 @@ internal sealed class StargazingTouch : MobileSystem
 	internal static bool SceneActive => isActive != null && !Main.gameMenu && Main.hasFocus && isActive();
 
 	internal static bool Active => getOffset != null && setOffset != null
-		&& MobileJoystickConfig.Instance is { EnableMobileControls: true, EnableTouchInput: true } && SceneActive;
+		&& MobileJoystickConfig.Instance is { EnableMobileControls: true } && SceneActive;
 
 	public override void PostSetupContent()
 	{

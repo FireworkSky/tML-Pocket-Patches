@@ -411,6 +411,32 @@ internal static partial class LuminancePerfPatch
                 return false;
             }
 
+            if (NativeRenderKernels.IsV4Available &&
+                pointsToCreate > 1 &&
+                mainPos.Length >= pointsToCreate)
+            {
+                int sampled;
+                unsafe
+                {
+                    fixed (Vector2* pSrc = _trailScratch)
+                    fixed (Vector2* pDst = mainPos)
+                    {
+                        sampled = NativeRenderKernels.TrailSampleLinear(
+                            (float*)pSrc,
+                            count,
+                            (float*)pDst,
+                            pointsToCreate,
+                            screenPos.X,
+                            screenPos.Y);
+                    }
+                }
+                if (sampled >= 0)
+                {
+                    _setPrimPositionsIndex!((short)sampled);
+                    return true;
+                }
+            }
+
             float denom = pointsToCreate - 1f;
             float countMinus1 = count - 1;
             short posIdx = 0;
@@ -474,6 +500,30 @@ internal static partial class LuminancePerfPatch
         {
             _setPrimPositionsIndex!(1);
             return false;
+        }
+
+        if (NativeRenderKernels.IsV4Available &&
+            pointsToCreate > 1 &&
+            mainPos.Length >= pointsToCreate + 2)
+        {
+            int sampled;
+            unsafe
+            {
+                fixed (Vector2* pSrc = _trailScratch)
+                fixed (Vector2* pDst = mainPos)
+                {
+                    sampled = NativeRenderKernels.TrailSampleCatmull(
+                        (float*)pSrc,
+                        validCount,
+                        (float*)pDst,
+                        pointsToCreate);
+                }
+            }
+            if (sampled >= 0)
+            {
+                _setPrimPositionsIndex!((short)sampled);
+                return true;
+            }
         }
 
         short outIdx = 1;

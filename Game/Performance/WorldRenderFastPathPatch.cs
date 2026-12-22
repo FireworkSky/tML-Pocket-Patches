@@ -91,6 +91,16 @@ internal static class WorldRenderFastPathPatch
     private static extern ref VertexColors WallDrawingGlowPaintRef(WallDrawing? self);
 
     private static WallGetTileDrawTextureDelegate? _wallGetTileDrawTexture;
+    private static uint[] _liquidBehindCandidates = Array.Empty<uint>();
+    private static ulong[] _blackRuns = Array.Empty<ulong>();
+    private static uint[] _wallCandidates = Array.Empty<uint>();
+    private static int _wallCandidateCount;
+    private static bool? _brightnessNativeSafe;
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_drawArea")]
+    private static extern ref Rectangle LiquidRendererDrawAreaRef(LiquidRenderer self);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_drawCache")]
+    private static extern ref LiquidRenderer.LiquidDrawCache[] LiquidRendererDrawCacheRef(LiquidRenderer self);
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
@@ -479,6 +489,66 @@ internal static class WorldRenderFastPathPatch
         ClampTileDrawRange(ref xStart, ref xEnd, ref yStart, ref yEnd,
             Math.Min(Main.maxTilesX, tilemap.Width), Math.Min(Main.maxTilesY, tilemap.Height), border: 0);
 
+        if (NativeRenderKernels.IsV4Available &&
+            xStart >= 0 &&
+            yStart >= 0 &&
+            xEnd <= tilemap.Width &&
+            yEnd <= tilemap.Height &&
+            xEnd <= 65536 &&
+            yEnd <= 65536 &&
+            solidTop is not null &&
+            blocksWater is not null &&
+            NativeRenderKernels.TryGetTileDataPointers(tilemap.Width, tilemap.Height, out NativeRenderKernels.TileDataPointers td))
+        {
+            int capacity = Math.Max((xEnd - xStart) * (yEnd - yStart), 16);
+            if (_liquidBehindCandidates.Length < capacity)
+            {
+                _liquidBehindCandidates = new uint[capacity];
+            }
+
+            int candidateCount;
+            unsafe
+            {
+                fixed (bool* pSolidTop = solidTop)
+                fixed (bool* pBlocksWater = blocksWater)
+                fixed (uint* pOut = _liquidBehindCandidates)
+                {
+                    var scanParams = new NativeRenderKernels.LiquidBehindScanParams
+                    {
+                        TileStates = td.TileStates,
+                        TileTypes = td.TileTypes,
+                        TileSolidTop = (byte*)pSolidTop,
+                        BlocksWater = (byte*)pBlocksWater,
+                        TileSolidTopLen = solidTop.Length,
+                        BlocksWaterLen = blocksWater.Length,
+                        TileStrideY = tilemap.Height,
+                        XStart = xStart,
+                        XEnd = xEnd,
+                        YStart = yStart,
+                        YEnd = yEnd,
+                    };
+                    candidateCount = NativeRenderKernels.ScanLiquidBehindCandidates(
+                        &scanParams,
+                        pOut,
+                        _liquidBehindCandidates.Length);
+                }
+            }
+
+            if (candidateCount >= 0)
+            {
+                uint[] candidates = _liquidBehindCandidates;
+                for (int i = 0; i < candidateCount; i++)
+                {
+                    uint packed = candidates[i];
+                    int x = (int)(packed & 0xFFFFu);
+                    int y = (int)(packed >> 16);
+                    Tile tile = tilemap[x, y];
+                    _drawTileLiquidBehind!(self, false, false, waterStyleOverride, unscaledPosition, offset, x, y, tile);
+                }
+                return;
+            }
+        }
+
         // Column-major traversal matching Main.tile[x, y] layout; skip inactive/solidTop/blocking tiles
         // before calling DrawTile_LiquidBehindTile (which otherwise fetches 4 neighbor tiles first).
         for (int x = xStart; x < xEnd; x++)
@@ -661,6 +731,30 @@ internal static class WorldRenderFastPathPatch
         SpriteBatch sb = Main.spriteBatch;
         Vector2 originShift = offset - screenPosition;
 
+        if (TryDrawBlackNative(
+                tilemap,
+                blockLight,
+                wallTransparent,
+                Main.tileSolid,
+                Main.tileSolidTop,
+                minX,
+                maxX,
+                minY,
+                maxY,
+                worldSurface,
+                underworldLayer,
+                showInvisible,
+                edgeActive,
+                drawToScreen,
+                liquidRenderer,
+                baseThreshold,
+                blackTex,
+                sb,
+                originShift))
+        {
+            return;
+        }
+
         // Column-major traversal matching Main.tile[x, y] and Lighting grid layout; emits vertical strips.
         for (int x = minX; x < maxX; x++)
         {
@@ -726,6 +820,168 @@ internal static class WorldRenderFastPathPatch
                 y++;
             }
         }
+    }
+
+    private static bool TryDrawBlackNative(
+        Tilemap tilemap,
+        bool[]? blockLight,
+        bool[]? wallTransparent,
+        bool[]? tileSolid,
+        bool[]? tileSolidTop,
+        int minX,
+        int maxX,
+        int minY,
+        int maxY,
+        double worldSurface,
+        int underworldLayer,
+        bool showInvisible,
+        bool edgeActive,
+        bool drawToScreen,
+        LiquidRenderer? liquidRenderer,
+        float baseThreshold,
+        Texture2D? blackTex,
+        SpriteBatch? sb,
+        Vector2 originShift)
+    {
+        _brightnessNativeSafe ??= LightingFastColorPatch.IsBrightnessUnhooked();
+        if (!NativeRenderKernels.IsV4Available ||
+            _brightnessNativeSafe != true ||
+            blackTex is null ||
+            sb is null ||
+            blockLight is null ||
+            wallTransparent is null ||
+            tileSolid is null ||
+            tileSolidTop is null ||
+            minX < 0 ||
+            minY < 0 ||
+            minX >= maxX ||
+            minY >= maxY ||
+            maxX > tilemap.Width ||
+            maxY > tilemap.Height ||
+            maxX > 65536 ||
+            maxY > 65536 ||
+            !NativeRenderKernels.TryGetTileDataPointers(tilemap.Width, tilemap.Height, out NativeRenderKernels.TileDataPointers td) ||
+            !LightingFastColorPatch.TryGetActiveLightGridForNative(
+                out Vector3[] lightColors,
+                out int lightAreaX,
+                out int lightAreaY,
+                out int lightAreaW,
+                out int lightAreaH,
+                out int lightMapHeight))
+        {
+            return false;
+        }
+
+        bool hasLiquidRenderer = liquidRenderer is not null;
+        LiquidRenderer.LiquidDrawCache[] drawCache = Array.Empty<LiquidRenderer.LiquidDrawCache>();
+        Rectangle liquidArea = default;
+        if (hasLiquidRenderer)
+        {
+            if (!NativeRenderKernels.IsLiquidV3Available)
+            {
+                return false;
+            }
+            drawCache = LiquidRendererDrawCacheRef(liquidRenderer!);
+            if (drawCache is null)
+            {
+                return false;
+            }
+            liquidArea = LiquidRendererDrawAreaRef(liquidRenderer!);
+        }
+
+        long maxRuns = (long)(maxX - minX) * (((maxY - minY) + 1) / 2);
+        if (maxRuns <= 0 || maxRuns > int.MaxValue)
+        {
+            return false;
+        }
+        int capacity = Math.Max((int)maxRuns, 16);
+        if (_blackRuns.Length < capacity)
+        {
+            _blackRuns = new ulong[capacity];
+        }
+
+        uint flags = 0u;
+        if (showInvisible) flags |= NativeRenderKernels.BlackScanFlagShowInvisible;
+        if (edgeActive) flags |= NativeRenderKernels.BlackScanFlagEdgeActive;
+        if (hasLiquidRenderer) flags |= NativeRenderKernels.BlackScanFlagHasLiquidRenderer;
+        if (drawToScreen) flags |= NativeRenderKernels.BlackScanFlagDrawToScreen;
+
+        int runCount;
+        unsafe
+        {
+            fixed (Vector3* pColors = lightColors)
+            fixed (bool* pBlock = blockLight)
+            fixed (bool* pWallTransparent = wallTransparent)
+            fixed (bool* pSolid = tileSolid)
+            fixed (bool* pSolidTop = tileSolidTop)
+            fixed (LiquidRenderer.LiquidDrawCache* pDrawCache = drawCache)
+            fixed (ulong* pRuns = _blackRuns)
+            {
+                var scanParams = new NativeRenderKernels.BlackRunScanParams
+                {
+                    LightColors = (float*)pColors,
+                    TileStates = td.TileStates,
+                    TileTypes = td.TileTypes,
+                    WallTypes = td.WallTypes,
+                    Liquids = td.Liquids,
+                    BrightInvis = td.BrightInvis,
+                    TileBlockLight = (byte*)pBlock,
+                    WallTransparent = (byte*)pWallTransparent,
+                    TileSolid = (byte*)pSolid,
+                    TileSolidTop = (byte*)pSolidTop,
+                    LiquidDrawCache = (byte*)pDrawCache,
+                    TileBlockLightLen = blockLight.Length,
+                    WallTransparentLen = wallTransparent.Length,
+                    TileSolidLen = tileSolid.Length,
+                    TileSolidTopLen = tileSolidTop.Length,
+                    LiquidDrawCacheLen = drawCache.Length,
+                    LightAreaX = lightAreaX,
+                    LightAreaY = lightAreaY,
+                    LightAreaW = lightAreaW,
+                    LightAreaH = lightAreaH,
+                    LightMapHeight = lightMapHeight,
+                    GlobalBrightness = Lighting.GlobalBrightness,
+                    TileStrideY = tilemap.Height,
+                    XStart = minX,
+                    XEnd = maxX,
+                    YStart = minY,
+                    YEnd = maxY,
+                    WorldSurface = worldSurface,
+                    UnderworldLayer = underworldLayer,
+                    BaseThreshold = baseThreshold,
+                    Flags = flags,
+                    LiquidAreaX = liquidArea.X,
+                    LiquidAreaY = liquidArea.Y,
+                    LiquidAreaH = liquidArea.Height,
+                    LiquidDrawCacheStride = NativeRenderKernels.LiquidDrawCacheStrideBytes,
+                    LiquidDrawCacheOffVisible = NativeRenderKernels.LiquidDrawCacheOffIsVisible,
+                    LiquidDrawCacheOffSurface = NativeRenderKernels.LiquidDrawCacheOffIsSurfaceLiquid,
+                };
+
+                runCount = NativeRenderKernels.ScanBlackRuns(&scanParams, pRuns, _blackRuns.Length);
+            }
+        }
+
+        if (runCount < 0)
+        {
+            return false;
+        }
+
+        ulong[] runs = _blackRuns;
+        for (int i = 0; i < runCount; i++)
+        {
+            ulong run = runs[i];
+            int x = (int)(run & 0xFFFFu);
+            int runStart = (int)((run >> 16) & 0xFFFFu);
+            int runLen = (int)(run >> 32);
+            sb.Draw(
+                blackTex,
+                new Vector2(x << 4, runStart << 4) + originShift,
+                new Rectangle(0, 0, 16, runLen << 4),
+                Color.Black);
+        }
+
+        return true;
     }
 
     // =========================================================================
@@ -905,6 +1161,94 @@ internal static class WorldRenderFastPathPatch
         return tileArray[x - 1, y].BlockType == BlockType.Solid && tileArray[x + 1, y].BlockType == BlockType.Solid;
     }
 
+    private static bool TryCollectWallCandidates(
+        Tilemap tilemap,
+        bool[]? tileSolid,
+        bool[]? tileSolidTop,
+        byte[]? tileLargeFrames,
+        bool[]? drawsWalls,
+        int xStart,
+        int xEnd,
+        int yStart,
+        int yEnd,
+        bool showInvisibleWalls)
+    {
+        if (!NativeRenderKernels.IsV4Available ||
+            tileSolid is null ||
+            tileSolidTop is null ||
+            tileLargeFrames is null ||
+            drawsWalls is null ||
+            xStart < 1 ||
+            yStart < 0 ||
+            xStart >= xEnd ||
+            yStart >= yEnd ||
+            xEnd > tilemap.Width - 1 ||
+            yEnd > tilemap.Height ||
+            xEnd > 65536 ||
+            yEnd > 65536 ||
+            !NativeRenderKernels.TryGetTileDataPointers(tilemap.Width, tilemap.Height, out NativeRenderKernels.TileDataPointers td))
+        {
+            return false;
+        }
+
+        long capacityLong = (long)(xEnd - xStart) * (yEnd - yStart);
+        if (capacityLong <= 0 || capacityLong > int.MaxValue)
+        {
+            return false;
+        }
+        int capacity = Math.Max((int)capacityLong, 16);
+        if (_wallCandidates.Length < capacity)
+        {
+            _wallCandidates = new uint[capacity];
+        }
+
+        int candidateCount;
+        unsafe
+        {
+            fixed (bool* pSolid = tileSolid)
+            fixed (bool* pSolidTop = tileSolidTop)
+            fixed (byte* pLargeFrames = tileLargeFrames)
+            fixed (bool* pDrawsWalls = drawsWalls)
+            fixed (uint* pOut = _wallCandidates)
+            {
+                var scanParams = new NativeRenderKernels.WallCandidateScanParams
+                {
+                    TileStates = td.TileStates,
+                    TileTypes = td.TileTypes,
+                    WallTypes = td.WallTypes,
+                    BrightInvis = td.BrightInvis,
+                    TileSolid = (byte*)pSolid,
+                    TileSolidTop = (byte*)pSolidTop,
+                    TileLargeFrames = pLargeFrames,
+                    DrawsWalls = (byte*)pDrawsWalls,
+                    TileSolidLen = tileSolid.Length,
+                    TileSolidTopLen = tileSolidTop.Length,
+                    TileLargeFramesLen = tileLargeFrames.Length,
+                    DrawsWallsLen = drawsWalls.Length,
+                    WorldWidth = tilemap.Width,
+                    TileStrideY = tilemap.Height,
+                    XStart = xStart,
+                    XEnd = xEnd,
+                    YStart = yStart,
+                    YEnd = yEnd,
+                    ShowInvisible = showInvisibleWalls ? 1 : 0,
+                };
+                candidateCount = NativeRenderKernels.ScanWallCandidates(
+                    &scanParams,
+                    pOut,
+                    _wallCandidates.Length);
+            }
+        }
+
+        if (candidateCount < 0)
+        {
+            return false;
+        }
+
+        _wallCandidateCount = candidateCount;
+        return true;
+    }
+
     private static void OnDrawWalls(DrawWallsOrig orig, WallDrawing self)
     {
         float gfxQuality = Main.gfxQuality;
@@ -969,123 +1313,153 @@ internal static class WorldRenderFastPathPatch
         Rectangle outlineTop = new Rectangle(0, 0, 16, 2);
         Rectangle outlineBottom = new Rectangle(0, 14, 16, 2);
 
-        for (int x = xStart; x < xEnd; x++)
+        void DrawWallAt(int x, int y)
         {
+            Tile tile = tileArray[x, y];
+            ushort wall = tile.WallType;
             float drawBaseX = (x << 4) - screenPosX + offset.X;
-            for (int y = yStart; y < yEnd; y++)
+            bool drawWall = !TileDrawBatchPatch.MayHaveWallPreDraw(wall) || WallLoader.PreDraw(x, y, wall, spriteBatch);
+            if (drawWall)
             {
-                Tile tile = tileArray[x, y];
-                ushort wall = tile.WallType;
-                if (wall == 0 ||
-                    IsFullOccludingTileFast(tileArray, tile, x, y, showInvisibleWalls, tileSolid, tileSolidTop, tileLargeFrames, drawsWalls) ||
-                    ((wall == 318 || tile.IsWallInvisible) && !showInvisibleWalls))
+                Color color = (wall == 318 || tile.IsWallFullbright) ? Color.White : Lighting.GetColor(x, y);
+                if (color.R == 0 && color.G == 0 && color.B == 0 && y < underworldLayer)
                 {
-                    continue;
+                    return;
                 }
 
-                bool drawWall = !TileDrawBatchPatch.MayHaveWallPreDraw(wall) || WallLoader.PreDraw(x, y, wall, spriteBatch);
-                if (drawWall)
+                if (!wallAssets[wall].IsLoaded)
                 {
-                    Color color = (wall == 318 || tile.IsWallFullbright) ? Color.White : Lighting.GetColor(x, y);
-                    if (color.R == 0 && color.G == 0 && color.B == 0 && y < underworldLayer)
+                    Main.instance.LoadWall(wall);
+                }
+
+                srcRect.X = tile.WallFrameX;
+                if ((uint)(wall - 242) <= 1u)
+                {
+                    int anim = (wallFrameCounter[wall] + x * 11 + y * 27) % 160;
+                    srcRect.Y = tile.WallFrameY + 180 * (anim / 20);
+                }
+                else
+                {
+                    srcRect.Y = tile.WallFrameY + wallFrame[wall] * 180;
+                }
+
+                float drawBaseY = (y << 4) - screenPosY + offset.Y;
+                Texture2D tex = _wallGetTileDrawTexture!(self, tile, x, y);
+
+                if (notRetro && !wallLight[wall] && wall != 241 && (wall < 88 || wall > 93) && !WorldGen.SolidTile(tile))
+                {
+                    if (wall == 346 || wall == 44)
+                    {
+                        Color disco = new Color((byte)Main.DiscoR, (byte)Main.DiscoG, (byte)Main.DiscoB);
+                        vertices.TopLeftColor = disco;
+                        vertices.TopRightColor = disco;
+                        vertices.BottomLeftColor = disco;
+                        vertices.BottomRightColor = disco;
+                    }
+                    else if (tile.IsWallFullbright)
+                    {
+                        vertices = glowPaintColors;
+                    }
+                    else
+                    {
+                        Lighting.GetCornerColors(x, y, out vertices);
+                        if ((uint)(wall - 341) <= 4u)
+                        {
+                            vertices.TopLeftColor = Color.Lerp(vertices.TopLeftColor, Color.White, 0.5f);
+                            vertices.TopRightColor = Color.Lerp(vertices.TopRightColor, Color.White, 0.5f);
+                            vertices.BottomLeftColor = Color.Lerp(vertices.BottomLeftColor, Color.White, 0.5f);
+                            vertices.BottomRightColor = Color.Lerp(vertices.BottomRightColor, Color.White, 0.5f);
+                        }
+                    }
+
+                    tileBatch.Draw(tex, new Vector2(drawBaseX - 8f, drawBaseY - 8f), srcRect, vertices, Vector2.Zero, 1f, SpriteEffects.None);
+                }
+                else
+                {
+                    Color drawColor = color;
+                    if (wall == 44 || wall == 346)
+                    {
+                        drawColor = new Color(Main.DiscoR, Main.DiscoG, Main.DiscoB);
+                    }
+                    if ((uint)(wall - 341) <= 4u)
+                    {
+                        drawColor = Color.Lerp(drawColor, Color.White, 0.5f);
+                    }
+
+                    spriteBatch.Draw(tex, new Vector2(drawBaseX - 8f, drawBaseY - 8f), srcRect, drawColor, 0f, Vector2.Zero, 1f, SpriteEffects.None, 0f);
+                }
+
+                if (color.R > outlineR || color.G > outlineG || color.B > outlineB)
+                {
+                    int blendHere = wallBlend[wall];
+                    ushort wLeft = tileArray[x - 1, y].WallType;
+                    if (wLeft > 0 && wallBlend[wLeft] != blendHere)
+                    {
+                        spriteBatch.Draw(wallOutlineTex, new Vector2(drawBaseX, drawBaseY), outlineLeft, color, 0f, Vector2.Zero, 1f, SpriteEffects.None, 0f);
+                    }
+
+                    ushort wRight = tileArray[x + 1, y].WallType;
+                    if (wRight > 0 && wallBlend[wRight] != blendHere)
+                    {
+                        spriteBatch.Draw(wallOutlineTex, new Vector2(drawBaseX + 14f, drawBaseY), outlineRight, color, 0f, Vector2.Zero, 1f, SpriteEffects.None, 0f);
+                    }
+
+                    ushort wTop = tileArray[x, y - 1].WallType;
+                    if (wTop > 0 && wallBlend[wTop] != blendHere)
+                    {
+                        spriteBatch.Draw(wallOutlineTex, new Vector2(drawBaseX, drawBaseY), outlineTop, color, 0f, Vector2.Zero, 1f, SpriteEffects.None, 0f);
+                    }
+
+                    ushort wBottom = tileArray[x, y + 1].WallType;
+                    if (wBottom > 0 && wallBlend[wBottom] != blendHere)
+                    {
+                        spriteBatch.Draw(wallOutlineTex, new Vector2(drawBaseX, drawBaseY + 14f), outlineBottom, color, 0f, Vector2.Zero, 1f, SpriteEffects.None, 0f);
+                    }
+                }
+            }
+
+            if (TileDrawBatchPatch.MayHaveWallPostDraw(wall))
+            {
+                WallLoader.PostDraw(x, y, wall, spriteBatch);
+            }
+        }
+
+        if (TryCollectWallCandidates(
+                tileArray,
+                tileSolid,
+                tileSolidTop,
+                tileLargeFrames,
+                drawsWalls,
+                xStart,
+                xEnd,
+                yStart,
+                yEnd,
+                showInvisibleWalls))
+        {
+            uint[] candidates = _wallCandidates;
+            int candidateCount = _wallCandidateCount;
+            for (int i = 0; i < candidateCount; i++)
+            {
+                uint packed = candidates[i];
+                DrawWallAt((int)(packed & 0xFFFFu), (int)(packed >> 16));
+            }
+        }
+        else
+        {
+            for (int x = xStart; x < xEnd; x++)
+            {
+                for (int y = yStart; y < yEnd; y++)
+                {
+                    Tile tile = tileArray[x, y];
+                    ushort wall = tile.WallType;
+                    if (wall == 0 ||
+                        IsFullOccludingTileFast(tileArray, tile, x, y, showInvisibleWalls, tileSolid, tileSolidTop, tileLargeFrames, drawsWalls) ||
+                        ((wall == 318 || tile.IsWallInvisible) && !showInvisibleWalls))
                     {
                         continue;
                     }
 
-                    if (!wallAssets[wall].IsLoaded)
-                    {
-                        Main.instance.LoadWall(wall);
-                    }
-
-                    srcRect.X = tile.WallFrameX;
-                    if ((uint)(wall - 242) <= 1u)
-                    {
-                        int anim = (wallFrameCounter[wall] + x * 11 + y * 27) % 160;
-                        srcRect.Y = tile.WallFrameY + 180 * (anim / 20);
-                    }
-                    else
-                    {
-                        srcRect.Y = tile.WallFrameY + wallFrame[wall] * 180;
-                    }
-
-                    float drawBaseY = (y << 4) - screenPosY + offset.Y;
-                    Texture2D tex = _wallGetTileDrawTexture!(self, tile, x, y);
-
-                    if (notRetro && !wallLight[wall] && wall != 241 && (wall < 88 || wall > 93) && !WorldGen.SolidTile(tile))
-                    {
-                        if (wall == 346 || wall == 44)
-                        {
-                            Color disco = new Color((byte)Main.DiscoR, (byte)Main.DiscoG, (byte)Main.DiscoB);
-                            vertices.TopLeftColor = disco;
-                            vertices.TopRightColor = disco;
-                            vertices.BottomLeftColor = disco;
-                            vertices.BottomRightColor = disco;
-                        }
-                        else if (tile.IsWallFullbright)
-                        {
-                            vertices = glowPaintColors;
-                        }
-                        else
-                        {
-                            Lighting.GetCornerColors(x, y, out vertices);
-                            if ((uint)(wall - 341) <= 4u)
-                            {
-                                vertices.TopLeftColor = Color.Lerp(vertices.TopLeftColor, Color.White, 0.5f);
-                                vertices.TopRightColor = Color.Lerp(vertices.TopRightColor, Color.White, 0.5f);
-                                vertices.BottomLeftColor = Color.Lerp(vertices.BottomLeftColor, Color.White, 0.5f);
-                                vertices.BottomRightColor = Color.Lerp(vertices.BottomRightColor, Color.White, 0.5f);
-                            }
-                        }
-
-                        tileBatch.Draw(tex, new Vector2(drawBaseX - 8f, drawBaseY - 8f), srcRect, vertices, Vector2.Zero, 1f, SpriteEffects.None);
-                    }
-                    else
-                    {
-                        Color drawColor = color;
-                        if (wall == 44 || wall == 346)
-                        {
-                            drawColor = new Color(Main.DiscoR, Main.DiscoG, Main.DiscoB);
-                        }
-                        if ((uint)(wall - 341) <= 4u)
-                        {
-                            drawColor = Color.Lerp(drawColor, Color.White, 0.5f);
-                        }
-
-                        spriteBatch.Draw(tex, new Vector2(drawBaseX - 8f, drawBaseY - 8f), srcRect, drawColor, 0f, Vector2.Zero, 1f, SpriteEffects.None, 0f);
-                    }
-
-                    if (color.R > outlineR || color.G > outlineG || color.B > outlineB)
-                    {
-                        int blendHere = wallBlend[wall];
-                        ushort wLeft = tileArray[x - 1, y].WallType;
-                        if (wLeft > 0 && wallBlend[wLeft] != blendHere)
-                        {
-                            spriteBatch.Draw(wallOutlineTex, new Vector2(drawBaseX, drawBaseY), outlineLeft, color, 0f, Vector2.Zero, 1f, SpriteEffects.None, 0f);
-                        }
-
-                        ushort wRight = tileArray[x + 1, y].WallType;
-                        if (wRight > 0 && wallBlend[wRight] != blendHere)
-                        {
-                            spriteBatch.Draw(wallOutlineTex, new Vector2(drawBaseX + 14f, drawBaseY), outlineRight, color, 0f, Vector2.Zero, 1f, SpriteEffects.None, 0f);
-                        }
-
-                        ushort wTop = tileArray[x, y - 1].WallType;
-                        if (wTop > 0 && wallBlend[wTop] != blendHere)
-                        {
-                            spriteBatch.Draw(wallOutlineTex, new Vector2(drawBaseX, drawBaseY), outlineTop, color, 0f, Vector2.Zero, 1f, SpriteEffects.None, 0f);
-                        }
-
-                        ushort wBottom = tileArray[x, y + 1].WallType;
-                        if (wBottom > 0 && wallBlend[wBottom] != blendHere)
-                        {
-                            spriteBatch.Draw(wallOutlineTex, new Vector2(drawBaseX, drawBaseY + 14f), outlineBottom, color, 0f, Vector2.Zero, 1f, SpriteEffects.None, 0f);
-                        }
-                    }
-                }
-
-                if (TileDrawBatchPatch.MayHaveWallPostDraw(wall))
-                {
-                    WallLoader.PostDraw(x, y, wall, spriteBatch);
+                    DrawWallAt(x, y);
                 }
             }
         }
@@ -1186,6 +1560,11 @@ internal static class WorldRenderFastPathPatch
         _getScreenDrawArea = null;
         _drawTileLiquidBehind = null;
         _wallGetTileDrawTexture = null;
+        _liquidBehindCandidates = Array.Empty<uint>();
+        _blackRuns = Array.Empty<ulong>();
+        _wallCandidates = Array.Empty<uint>();
+        _wallCandidateCount = 0;
+        _brightnessNativeSafe = null;
     }
 
     private sealed class StateResetDisposable : IDisposable

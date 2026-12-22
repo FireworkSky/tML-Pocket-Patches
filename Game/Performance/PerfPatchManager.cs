@@ -164,6 +164,7 @@ public static class PerfPatchManager
         OnGameThread(() =>
         {
             PerfFixes.AssetMemoryPatch.BeforeModUnload();
+            SetupContentFastPathPatch.ClearGlobalCaches();
             ClearModHooks();
             ClearPreLoadHooks();
         });
@@ -219,7 +220,7 @@ public static class PerfPatchManager
         SyncGcTuning(config);
         OnGameThread(() =>
         {
-            InstallModLifecyclePatches(config);
+            InstallModLifecyclePatches(config, bridge);
             if (!HasStandalonePerformanceFixesMod())
             {
                 PerfFixes.AssetMemoryPatch.ApplyPostLoad(config);
@@ -228,7 +229,7 @@ public static class PerfPatchManager
         Console.WriteLine($"[MobilePerfSuite] ModContent.Load synced: {config.ToSummary()}.");
     }
 
-    private static bool HasStandalonePerformanceFixesMod()
+    internal static bool HasStandalonePerformanceFixesMod()
     {
         try
         {
@@ -258,6 +259,7 @@ public static class PerfPatchManager
         OnGameThread(() =>
         {
             PerfFixes.AssetMemoryPatch.BeforeModUnload();
+            SetupContentFastPathPatch.ClearGlobalCaches();
             ClearModHooks();
             ClearPreLoadHooks();
         });
@@ -283,9 +285,14 @@ public static class PerfPatchManager
             PerfFixes.TextureAheadPatch.OnWorldUnload();
             PerfFixes.SectionsAheadPatch.OnWorldUnload();
             PerfFixes.HighFpsFramePatch.OnWorldUnload();
+            PerfFixes.TextAndUiFastPathPatch.OnWorldUnload();
             PerfFixes.EntityReplayPatch.OnWorldUnload();
             PerfFixes.MultiplayerPerfPatch.OnWorldUnload();
             PerfFixes.ModPackFixesCoordinator.OnWorldUnload();
+            NoxusBossPerfPatch.OnWorldUnload();
+            EngineFastPathPatch.OnWorldUnload();
+            SimulationAndWorldFastPathPatch.OnWorldUnload();
+            GpuBandwidthFastPathPatch.OnWorldUnload();
 
             PerfConfig cfg = CurrentConfig;
             if (!GcTuningPatch.IsInitialized)
@@ -375,12 +382,21 @@ public static class PerfPatchManager
     {
         if (config.GcSustainedLowLatency)
         {
-            if (!GcTuningPatch.IsInitialized && GcTuningPatch.Initialize() == 0)
+            IAndroidBridge? bridge;
+            lock (SyncLock)
+            {
+                bridge = _bridge;
+            }
+            if (!GcTuningPatch.IsInitialized && GcTuningPatch.Initialize(bridge) == 0)
             {
                 lock (SyncLock)
                 {
                     _gcTuningOwnedBySuite = true;
                 }
+            }
+            else if (bridge is not null)
+            {
+                GcTuningPatch.Initialize(bridge);
             }
         }
         else
@@ -399,24 +415,29 @@ public static class PerfPatchManager
         }
     }
 
-    private static void InstallModLifecyclePatches(PerfConfig config)
+    private static void InstallModLifecyclePatches(PerfConfig config, IAndroidBridge? bridge)
     {
-        foreach (IDisposable hook in ParticleBudgetPatch.Install(config, () => AdpfPatch.CurrentThermalPressure))
+        foreach (IDisposable hook in ParticleBudgetPatch.Install(config, () => AdpfPatch.EffectiveThermalPressure))
         {
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in LightingBudgetPatch.Install(config, () => AdpfPatch.CurrentThermalPressure))
+        foreach (IDisposable hook in LightingBudgetPatch.Install(config, () => AdpfPatch.EffectiveThermalPressure))
         {
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in RenderTargetCachePatch.Install(config))
+        foreach (IDisposable hook in RenderTargetCachePatch.Install(config, () => AdpfPatch.GovernorState))
         {
             RegisterModHook(hook);
         }
 
         foreach (IDisposable hook in HotLoopPoolingPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in DrawMurderAuroraScratchPatch.Install(config))
         {
             RegisterModHook(hook);
         }
@@ -464,16 +485,65 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
+        foreach (IDisposable hook in LuminancePerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in CalamityPerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in NoxusBossPerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in InfernumPerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in GpuBandwidthFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in WorldRenderFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in EntityAndLightingFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in EntityHookDispatchPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in UiAndInventoryFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in SimulationAndWorldFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
         foreach (IDisposable hook in AsyncAudioDecodePatch.Install(config))
         {
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in ShaderWarmupPatch.Install(config))
+        foreach (IDisposable hook in ShaderWarmupPatch.Install(config, bridge))
         {
             RegisterModHook(hook);
         }
-
         if (HasStandalonePerformanceFixesMod())
         {
             return;

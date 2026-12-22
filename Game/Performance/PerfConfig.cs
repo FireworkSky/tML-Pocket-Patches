@@ -108,6 +108,24 @@ public sealed class PerfConfig
     public string EffectiveThermalStepDownMode =>
         NormalizeThermalMode(ThermalStepDownMode, ThermalAutoStepDown ? ThermalModeOn : ThermalModeOff);
 
+    public static PerfConfig CreatePresetForRecommendedTier()
+    {
+        string? tier = Environment.GetEnvironmentVariable("TML_PERF_RECOMMENDED_TIER");
+        if (string.Equals(tier, "low", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateLowPreset();
+        }
+        if (string.Equals(tier, "high", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateHighPreset();
+        }
+        if (string.Equals(tier, "flagship", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateFlagshipPreset();
+        }
+        return CreateRecommendedPreset();
+    }
+
     public static PerfConfig CreateDefault() => new();
 
     public static PerfConfig CreateLowPreset() => new()
@@ -133,18 +151,18 @@ public sealed class PerfConfig
         LazyMusic = true,
         TrimHookMemory = true,
         LazyTextures = true,
-        BackgroundXnbPreload = true,
+        BackgroundXnbPreload = false,
         InterfaceListPerTick = true,
         PreframeSections = true,
         ModPackFixes = true,
         SpreadWorldUpdate = true,
-        BlurLightInBackground = true,
-        ReplayEntityDraws = true,
-        SplitTicks = true,
+        BlurLightInBackground = false,
+        ReplayEntityDraws = false,
+        SplitTicks = false,
         BlockClientTileSpawns = true,
         TileStreaming = true,
         SmoothOtherPlayers = true,
-        WeakPcMode = false,
+        WeakPcMode = true,
         HideOtherPlayersAttacks = false,
     };
 
@@ -160,7 +178,7 @@ public sealed class PerfConfig
         OffscreenGoreCulling = true,
         MaxActiveDustBudget = RecommendedDustBudget,
         LightingUpdateBudget = RecommendedLightingCadence,
-        RenderTargetCadence = 3,
+        RenderTargetCadence = 2,
         TileBatching = true,
         SpriteBatchFastPath = false,
         HotLoopPooling = true,
@@ -232,8 +250,8 @@ public sealed class PerfConfig
     public static PerfConfig CreateFlagshipPreset() => new()
     {
         GcSustainedLowLatency = true,
-        OffscreenDustCulling = false,
-        OffscreenGoreCulling = false,
+        OffscreenDustCulling = true,
+        OffscreenGoreCulling = true,
         MaxActiveDustBudget = FlagshipDustBudget,
         LightingUpdateBudget = RecommendedLightingCadence,
         RenderTargetCadence = 2,
@@ -241,12 +259,12 @@ public sealed class PerfConfig
         SpriteBatchFastPath = false,
         HotLoopPooling = true,
         SimdLightBlur = true,
-        BigLittleParallelTuning = false,
+        BigLittleParallelTuning = true,
         AssetLookupCache = true,
         OffscreenVisualDrawCulling = true,
         LowEndCullMargins = false,
-        ThermalAutoStepDown = false,
-        ThermalStepDownMode = ThermalModeOff,
+        ThermalAutoStepDown = true,
+        ThermalStepDownMode = ThermalModeLight,
         CompactMemory = true,
         PoolAssetBuffers = true,
         LazyMusic = true,
@@ -318,7 +336,7 @@ public sealed class PerfConfig
         {
             if (!File.Exists(configPath))
             {
-                PerfConfig initial = useRecommendedPreset ? CreateRecommendedPreset() : CreateDefault();
+                PerfConfig initial = useRecommendedPreset ? CreatePresetForRecommendedTier() : CreateDefault();
                 TryWriteDefaultFile(configPath, initial, useRecommendedPreset);
                 return initial;
             }

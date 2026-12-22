@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using MobileLauncher.Patches;
 using System;
 using System.Linq.Expressions;
@@ -5,7 +6,6 @@ using System.Reflection;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
-using Microsoft.Xna.Framework.Input.Touch;
 using Mono.Cecil.Cil;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
@@ -35,7 +35,7 @@ public sealed partial class MobileExternalUiSystem
 	private static Type cachedBaseStorageUiType, cachedStoragePageType, cachedCraftingStateType, cachedCraftingPageType;
 	private static Type cachedMagicSlotType, cachedMagicScrollbarType;
 	private static FieldInfo baseCurrentPageField, storagePageSlotZoneField, storagePageTopBarField;
-	private static FieldInfo craftingStorageZoneField, craftingResultZoneField, craftingStationZoneField;
+	private static FieldInfo craftingStorageZoneField, craftingStationZoneField;
 	private static Func<object, Item> magicSlotStoredItemGet;
 	private static PropertyInfo magicSlotStoredItemProp;
 	private static Func<object, float> scrollbarViewPosGet, scrollbarViewSizeGet, scrollbarMaxViewSizeGet;
@@ -97,12 +97,13 @@ public sealed partial class MobileExternalUiSystem
 
 					UIElement pageZone = GetStoragePageSlotZone(currentPage);
 					if (!insidePage) {
-						// Fallback when expanded panel padding/viewArea sits under the drop point.
-						if (!ContainsUiPoint(currentPage, uiPoint) && !ContainsUiPoint(pageZone, uiPoint)) continue;
+						// Only accept drop points inside the actual storage deposit grid.
+						if (!ContainsUiPoint(pageZone, uiPoint)) continue;
 					}
-					if (zone == null) zone = pageZone;
+					if (zone == null && ContainsUiPoint(pageZone, uiPoint)) zone = pageZone;
 
-					targetSlot = slot ?? FirstMagicStorageSlot(zone) ?? FirstMagicStorageSlot(currentPage);
+					bool allowFirstSlotFallback = ReferenceEquals(zone, pageZone) && ContainsUiPoint(pageZone, uiPoint);
+					targetSlot = slot ?? (allowFirstSlotFallback ? FirstMagicStorageSlot(pageZone) : null);
 					if (targetSlot == null) continue;
 					state = panel.State;
 					highlightElement = zone ?? currentPage;
@@ -110,9 +111,10 @@ public sealed partial class MobileExternalUiSystem
 					return true;
 				}
 
-				// CraftingUIState / DecraftingUIState: allow dropping on stationZone, storageZone, or resultZone.
+				// CraftingUIState / DecraftingUIState: allow dropping on stationZone or storageZone (never read-only resultZone).
 				if (TryGetCraftingDropZone(panel.State, hit, uiPoint, out UIElement craftSlot, out UIElement craftZone)) {
-					targetSlot = craftSlot ?? FirstMagicStorageSlot(craftZone);
+					bool allowFirstSlotFallback = IsCraftingStorageZone(panel.State, craftZone) && ContainsUiPoint(craftZone, uiPoint);
+					targetSlot = craftSlot ?? (allowFirstSlotFallback ? FirstMagicStorageSlot(craftZone) : null);
 					if (targetSlot == null) continue;
 					state = panel.State;
 					highlightElement = craftZone;
@@ -401,10 +403,6 @@ public sealed partial class MobileExternalUiSystem
 			zone = storageZone;
 			return true;
 		}
-		if (craftingResultZoneField?.GetValue(state) is UIElement resultZone && ContainsUiPoint(resultZone, uiPoint)) {
-			zone = resultZone;
-			return true;
-		}
 		return false;
 	}
 
@@ -422,7 +420,6 @@ public sealed partial class MobileExternalUiSystem
 		if (cachedCraftingStateType == stateType) return;
 		cachedCraftingStateType = stateType;
 		craftingStorageZoneField = FindFieldInHierarchy(stateType, "storageZone");
-		craftingResultZoneField = FindFieldInHierarchy(stateType, "resultZone");
 	}
 
 	private static void EnsureCraftingPageFields(Type pageType)
@@ -432,12 +429,17 @@ public sealed partial class MobileExternalUiSystem
 		craftingStationZoneField = FindFieldInHierarchy(pageType, "stationZone");
 	}
 
+	private static bool IsCraftingStorageZone(UIState state, UIElement zone)
+	{
+		if (state == null || zone == null) return false;
+		EnsureCraftingZoneFields(state.GetType());
+		return ReferenceEquals(zone, craftingStorageZoneField?.GetValue(state));
+	}
+
 	private static bool IsDepositableCraftingZone(UIState state, UIElement recipesPage, UIElement zone)
 	{
 		if (zone == null) return false;
-		EnsureCraftingZoneFields(state.GetType());
-		if (ReferenceEquals(zone, craftingStorageZoneField?.GetValue(state))
-			|| ReferenceEquals(zone, craftingResultZoneField?.GetValue(state)))
+		if (IsCraftingStorageZone(state, zone))
 			return true;
 
 		if (recipesPage != null) {
@@ -611,7 +613,6 @@ public sealed partial class MobileExternalUiSystem
 		storagePageSlotZoneField = null;
 		storagePageTopBarField = null;
 		craftingStorageZoneField = null;
-		craftingResultZoneField = null;
 		craftingStationZoneField = null;
 		magicSlotStoredItemProp = null;
 		magicSlotStoredItemGet = null;
@@ -717,12 +718,12 @@ public partial class MobileInventorySystem
 
 	private void UpdateMagicStorageTouch()
 	{
-		if (!Active || MobileTrackpad.Enabled || !Main.hasFocus || dragSource.HasValue || splitSource.HasValue) {
+		if (!Active || !Main.hasFocus || dragSource.HasValue || splitSource.HasValue) {
 			ClearMagicStorageTouch();
 			return;
 		}
 
-		TouchCollection touches = MobileTouchInput.GetState();
+		List<MobileTouchContact> touches = MobileTouchInput.GetState();
 
 		// 1. Touch-friendly Magic Storage scrollbar dragging (wider hit-target than the 20px mouse bar).
 		if (magicScrollFinger >= 0) {
@@ -730,12 +731,12 @@ public partial class MobileInventorySystem
 			foreach (var touch in touches) {
 				if (touch.Id != magicScrollFinger) continue;
 				found = true;
-				if (touch.State is TouchLocationState.Released or TouchLocationState.Invalid || magicScrollBar?.Parent == null) {
+				if (touch.State is TouchPhase.Released or TouchPhase.Invalid || magicScrollBar?.Parent == null) {
 					magicScrollFinger = -1;
 					magicScrollState = null;
 					magicScrollBar = null;
 				} else {
-					ApplyMagicScrollbarDrag(MobileJoystickInput.ScaleTouchPosition(touch.Position));
+					ApplyMagicScrollbarDrag(touch.Position);
 				}
 				break;
 			}
@@ -746,8 +747,8 @@ public partial class MobileInventorySystem
 			}
 		} else if (magicDragFinger < 0 && touchId < 0) {
 			foreach (var touch in touches) {
-				if (touch.State != TouchLocationState.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
-				Vector2 pos = MobileJoystickInput.ScaleTouchPosition(touch.Position);
+				if (touch.State != TouchPhase.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
+				Vector2 pos = touch.Position;
 				if (!MobileExternalUiSystem.TryFindMagicStorageScrollbar(pos, out UIState scrollState, out UIElement bar, out float scale)) continue;
 				if (!MobileExternalUiSystem.TryReadMagicScrollbarMetrics(bar, out _, out float viewSize, out float maxViewSize, out bool vertical, out Rectangle handleRect)) continue;
 				magicScrollFinger = touch.Id;
@@ -783,12 +784,12 @@ public partial class MobileInventorySystem
 			foreach (var touch in touches) {
 				if (touch.Id != magicDragFinger) continue;
 				found = true;
-				Vector2 pos = MobileJoystickInput.ScaleTouchPosition(touch.Position);
+				Vector2 pos = touch.Position;
 				magicDragPos = pos;
 				float dragThresholdScale = layout.Scale > 0f ? layout.Scale : 1f;
 				if (!magicDragging && Vector2.DistanceSquared(pos, magicDragStart) >= 64f * dragThresholdScale * dragThresholdScale)
 					magicDragging = true;
-				if (touch.State == TouchLocationState.Released) {
+				if (touch.State == TouchPhase.Released) {
 					if (magicDragging) {
 						magicDragPendingDrop = true;
 						magicDragReleasePos = pos;
@@ -798,7 +799,7 @@ public partial class MobileInventorySystem
 					}
 					magicDragFinger = -1;
 					magicDragging = false;
-				} else if (touch.State == TouchLocationState.Invalid) {
+				} else if (touch.State == TouchPhase.Invalid) {
 					ClearMagicStorageTouch();
 				}
 				break;
@@ -816,8 +817,8 @@ public partial class MobileInventorySystem
 		} else if (!magicDragPendingDrop && touchId < 0 && Main.mouseItem.IsAir
 			&& Main.LocalPlayer.itemAnimation == 0 && Main.LocalPlayer.itemTime == 0) {
 			foreach (var touch in touches) {
-				if (touch.State != TouchLocationState.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
-				Vector2 pos = MobileJoystickInput.ScaleTouchPosition(touch.Position);
+				if (touch.State != TouchPhase.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
+				Vector2 pos = touch.Position;
 				if (!MobileExternalUiSystem.TryGetMagicStorageDragSlot(pos, out UIState dragState, out UIElement slot, out Item stored, out float scale)) continue;
 				magicDragFinger = touch.Id;
 				magicDragState = dragState;

@@ -56,6 +56,7 @@ internal static class ModPackFixesCalamity
     {
         public object? SizeCallback;
         public object? Descriptor;
+        public Point BackBuffer;
     }
 
     private const double MetaballIdleSeconds = 15.0;
@@ -71,13 +72,15 @@ internal static class ModPackFixesCalamity
     private static readonly Dictionary<object, double> MetaballLastActive = new(ReferenceEqualityComparer.Instance);
     private static readonly Dictionary<object, List<MetaballSpec>> MetaballReleased = new(ReferenceEqualityComparer.Instance);
     private static readonly Stopwatch MetaballClock = Stopwatch.StartNew();
+    private static double _lastIdleMetaballMaintenanceSec;
 
     // ---- PixelationLayers (Luminance + CalamityMod) ----
     private static readonly RenderTarget2D?[] ClearPixelTargets = new RenderTarget2D?[32];
 
     // ---- InvisibleRain (CalamityMod) ----
     private const string NuclearTorrentForegroundName = "CalamityMod.ForegroundDrawing.LoopingTextures.NuclearTorrentForeground";
-    private static FieldInfo? _rainIntensityField;
+    private static Type? _rainType;
+    private static Func<object, float>? _getRainIntensity;
     private static float _rainIntensityMax = -1f;
 
     // ---- SubworldCheckCache (CalamityMod) ----
@@ -108,11 +111,10 @@ internal static class ModPackFixesCalamity
     private static Func<Color[], Color>? _entropyCountBossbarColor;
     private static readonly HashSet<int> EntropyBossbarTried = new();
 
-    // ---- CalamityOverhaul: StrokeRotation & EmptyAmmoItem ----
+    // ---- CalamityOverhaul: StrokeRotation ----
     private static int _strokeLastBits = int.MinValue;
     private static float _strokeLastCos = 1f;
     private static float _strokeLastSin;
-    private static Item? _sharedEmptyAmmo;
 
     internal static int Install(List<IDisposable> created, DetourConfig order)
     {
@@ -131,7 +133,7 @@ internal static class ModPackFixesCalamity
         count += ModPackFixesCoordinator.Try("Entropy.OverlayPaths", () => ApplyOverlayPaths(created, order));
         count += ModPackFixesCoordinator.Try("Entropy.BossbarColors", () => ApplyEntropyBossbarColors(created, order));
         count += ModPackFixesCoordinator.Try("Overhaul.StrokeRotation", () => ApplyOverhaulStrokeRotation(created, order));
-        count += ModPackFixesCoordinator.Try("Overhaul.EmptyAmmoItem", () => ApplyOverhaulEmptyAmmoItem(created, order));
+        // Keep Overhaul's new Item() per TargetLockAmmo field. The item escapes to the mod.
         return count;
     }
 
@@ -149,6 +151,7 @@ internal static class ModPackFixesCalamity
 
         MetaballLastActive.Clear();
         MetaballReleased.Clear();
+        _lastIdleMetaballMaintenanceSec = 0.0;
         _metaballs = null;
         _layerTargets = null;
         _anythingToDraw = null;
@@ -161,7 +164,8 @@ internal static class ModPackFixesCalamity
 
         Array.Clear(ClearPixelTargets);
 
-        _rainIntensityField = null;
+        _rainType = null;
+        _getRainIntensity = null;
         _rainIntensityMax = -1f;
 
         _subworldCachedAt = uint.MaxValue;
@@ -181,7 +185,6 @@ internal static class ModPackFixesCalamity
         EntropyBossbarTried.Clear();
 
         _strokeLastBits = int.MinValue;
-        _sharedEmptyAmmo = null;
     }
 
     // ---- 1. PolarityPulses ----
@@ -347,11 +350,17 @@ internal static class ModPackFixesCalamity
         Type? baseType = calamity.Code.GetType("CalamityMod.ForegroundDrawing.LoopingTextures.LoopingTextureForeground");
         Type? rainType = calamity.Code.GetType(NuclearTorrentForegroundName);
         MethodInfo? target = baseType?.GetMethod("PostDrawTiles", Type.EmptyTypes);
-        _rainIntensityField = baseType?.GetField("Intensity");
-        if (target is null || _rainIntensityField?.FieldType != typeof(float) || rainType?.GetProperty("IntensityMaximum") is null)
+        FieldInfo? rainIntensityField = baseType?.GetField("Intensity");
+        if (baseType is null || rainType is null || target is null ||
+            rainIntensityField?.FieldType != typeof(float) || rainType.GetProperty("IntensityMaximum") is null)
         {
             return false;
         }
+
+        ParameterExpression objParam = Expression.Parameter(typeof(object), "self");
+        _getRainIntensity = Expression.Lambda<Func<object, float>>(
+            Expression.Field(Expression.Convert(objParam, baseType), rainIntensityField), objParam).Compile();
+        _rainType = rainType;
 
         GuardedHookResult res = IlConflictGuard.TryInstallILHook(
             "PerfFixes.Calamity.InvisibleRain",
@@ -392,7 +401,8 @@ internal static class ModPackFixesCalamity
 
     private static bool ShouldDrawRainForeground(ModSystem self)
     {
-        if (_rainIntensityField is null || self.GetType().FullName != NuclearTorrentForegroundName)
+        Func<object, float>? getIntensity = _getRainIntensity;
+        if (getIntensity is null || self.GetType() != _rainType)
         {
             return true;
         }
@@ -402,7 +412,7 @@ internal static class ModPackFixesCalamity
             _rainIntensityMax = (float)(self.GetType().GetProperty("IntensityMaximum")?.GetValue(self) ?? 1f);
         }
 
-        float intensity = (float)_rainIntensityField.GetValue(self)!;
+        float intensity = getIntensity(self);
         if (intensity >= 0.0019607844f) return true;
         return _rainIntensityMax > 0f && intensity / _rainIntensityMax / 4f >= 0.0019607844f;
     }
@@ -534,6 +544,15 @@ internal static class ModPackFixesCalamity
         return true;
     }
 
+    internal static void MaintainIdleMetaballTargets()
+    {
+        if (_metaballs is null) return;
+        double now = MetaballClock.Elapsed.TotalSeconds;
+        if (now - _lastIdleMetaballMaintenanceSec < 1.0) return;
+        _lastIdleMetaballMaintenanceSec = now;
+        BeforePrepareMetaballs();
+    }
+
     private static void BeforePrepareMetaballs()
     {
         if (_metaballs is null || _layerTargets is null || _anythingToDraw is null || !Program.IsMainThread)
@@ -549,31 +568,38 @@ internal static class ModPackFixesCalamity
             {
                 object? m = all[i];
                 if (m is null) continue;
-                IList leases = _layerTargets(m);
-                if (_anythingToDraw(m))
+                try
                 {
-                    MetaballLastActive[m] = now;
-                    if (leases.Count == 0 && MetaballReleased.Remove(m, out List<MetaballSpec>? specs))
+                    IList leases = _layerTargets(m);
+                    if (_anythingToDraw(m))
                     {
-                        RecreateMetaballTargets(leases, specs);
+                        MetaballLastActive[m] = now;
+                        if (leases.Count == 0 && MetaballReleased.TryGetValue(m, out List<MetaballSpec>? specs))
+                        {
+                            if (RecreateMetaballTargets(leases, specs)) MetaballReleased.Remove(m);
+                        }
+                        continue;
                     }
-                    continue;
-                }
 
-                if (!MetaballLastActive.TryGetValue(m, out double since))
-                {
-                    since = MetaballLastActive[m] = now;
-                }
+                    if (!MetaballLastActive.TryGetValue(m, out double since))
+                    {
+                        since = MetaballLastActive[m] = now;
+                    }
 
-                if (leases.Count > 0 && now - since > MetaballIdleSeconds)
+                    if (leases.Count > 0 && now - since > MetaballIdleSeconds)
+                    {
+                        ReleaseMetaballTargets(m, leases);
+                    }
+                }
+                catch (Exception ex)
                 {
-                    ReleaseMetaballTargets(m, leases);
+                    Console.WriteLine($"[MobilePerfCalamity] Retrying {m.GetType().Name} targets later: {ex.Message}");
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
-            _metaballs = null;
+            Console.WriteLine($"[MobilePerfCalamity] metaball target maintenance deferred: {ex.Message}");
         }
     }
 
@@ -586,35 +612,75 @@ internal static class ModPackFixesCalamity
         }
 
         var specs = new List<MetaballSpec>(leases.Count);
+        PresentationParameters pp = Main.instance.GraphicsDevice.PresentationParameters;
         foreach (object? lease in leases)
         {
             RenderTarget2D rt = _leaseTarget(lease!);
             specs.Add(new MetaballSpec
             {
                 SizeCallback = _metaballPoolCache[lease!],
+                BackBuffer = new Point(pp.BackBufferWidth, pp.BackBufferHeight),
                 Descriptor = _metaballDescriptorFrom.Invoke(null, new object[] { rt }),
             });
-            ((IDisposable)lease!).Dispose();
         }
-        leases.Clear();
         MetaballReleased[m] = specs;
+        while (leases.Count > 0)
+        {
+            var lease = (IDisposable)leases[leases.Count - 1]!;
+            leases.RemoveAt(leases.Count - 1);
+            try { lease.Dispose(); }
+            catch (Exception ex) { Console.WriteLine($"[MobilePerfCalamity] Lease disposal failed: {ex.Message}"); }
+        }
     }
 
-    private static void RecreateMetaballTargets(IList leases, List<MetaballSpec> specs)
+    internal static bool TryRestoreLayers(IList leases, int count, Func<int, object?> rent)
     {
-        if (_metaballDescriptorType is null || _metaballRent is null || _metaballPool is null || _leaseTarget is null) return;
-        GraphicsDevice device = Main.instance.GraphicsDevice;
-        Type nullableDesc = typeof(Nullable<>).MakeGenericType(_metaballDescriptorType);
-        foreach (MetaballSpec s in specs)
+        try
         {
-            object? descriptor = Activator.CreateInstance(nullableDesc, s.Descriptor);
-            object? lease = _metaballRent.Invoke(_metaballPool, new[] { (object)device, s.SizeCallback!, descriptor });
-            if (lease is not null)
+            for (int i = 0; i < count; i++)
             {
-                _leaseTarget(lease);
+                object lease = rent(i) ?? throw new InvalidOperationException("No metaball lease");
                 leases.Add(lease);
             }
+            return true;
         }
+        catch
+        {
+            while (leases.Count > 0)
+            {
+                int last = leases.Count - 1;
+                var lease = leases[last] as IDisposable;
+                leases.RemoveAt(last);
+                lease?.Dispose();
+            }
+            throw;
+        }
+    }
+
+    private static bool RecreateMetaballTargets(IList leases, List<MetaballSpec> specs)
+    {
+        if (_metaballDescriptorType is null || _metaballRent is null || _metaballPool is null || _leaseTarget is null) return false;
+        GraphicsDevice device = Main.instance.GraphicsDevice;
+        PresentationParameters pp = device.PresentationParameters;
+        var backBuffer = new Point(pp.BackBufferWidth, pp.BackBufferHeight);
+        return TryRestoreLayers(leases, specs.Count, i =>
+        {
+            MetaballSpec s = specs[i];
+            // A null descriptor lets ScreenspaceTargetPool query the size callback after resize.
+            object? descriptor = s.BackBuffer == backBuffer ? s.Descriptor : null;
+            object? lease = _metaballRent.Invoke(_metaballPool, new[] { (object)device, s.SizeCallback!, descriptor });
+            if (lease is null) return null;
+            try
+            {
+                _leaseTarget(lease);
+                return lease;
+            }
+            catch
+            {
+                (lease as IDisposable)?.Dispose();
+                throw;
+            }
+        });
     }
 
     // ---- 6. SubworldCheckCache ----
@@ -665,7 +731,7 @@ internal static class ModPackFixesCalamity
     // ---- 8 & 9. PixelationLayers (Luminance + CalamityMod, Android IsContentLost safe) ----
     private static bool ApplyLuminancePixelation(List<IDisposable> created, DetourConfig order)
     {
-        if (Main.dedServ) return false;
+        if (Main.dedServ || LuminancePerfPatch.IsPixelationHookActive) return false;
         Type? system = ModPackFixesCoordinator.FindType("Luminance", "Luminance.Core.Graphics.PrimitivePixelationSystem");
         Type? managed = ModPackFixesCoordinator.FindType("Luminance", "Luminance.Core.Graphics.ManagedRenderTarget");
         MethodInfo? fill = FindStaticByParamCount(system, "DrawPrimsToRenderTarget", 3);
@@ -710,7 +776,7 @@ internal static class ModPackFixesCalamity
 
     private static bool ApplyCalamityPixelation(List<IDisposable> created, DetourConfig order)
     {
-        if (Main.dedServ) return false;
+        if (Main.dedServ || CalamityPerfPatch.IsPixelationHookActive) return false;
         Type? system = ModPackFixesCoordinator.FindType("CalamityMod", "CalamityMod.Graphics.Primitives.PrimitivePixelationSystem");
         MethodInfo? fill = FindStaticByParamCount(system, "DrawPrimsToRenderTarget", 3);
         MethodInfo? show = FindStaticByParamCount(system, "DrawTargetScaled", 1);
@@ -1066,40 +1132,4 @@ internal static class ModPackFixesCalamity
             center.X + spun.X * _strokeLastCos - spun.Y * _strokeLastSin,
             center.Y + spun.X * _strokeLastSin + spun.Y * _strokeLastCos);
     }
-
-    // ---- 15. CalamityOverhaul EmptyAmmoItem ----
-    private static bool ApplyOverhaulEmptyAmmoItem(List<IDisposable> created, DetourConfig order)
-    {
-        MethodInfo? target = ModPackFixesCoordinator.FindMethod("CalamityOverhaul", "CalamityOverhaul.Content.CWRItem", "PreSetDefaults", new[] { typeof(Item) });
-        if (target is null || !target.IsStatic) return false;
-
-        GuardedHookResult res = IlConflictGuard.TryInstallILHook(
-            "PerfFixes.Overhaul.EmptyAmmoItem",
-            target,
-            il =>
-            {
-                var c = new ILCursor(il);
-                int replaced = 0;
-                FieldReference? fld = null;
-                while (c.TryGotoNext(MoveType.Before,
-                    i => i.MatchNewobj<Item>(),
-                    i => i.MatchStfld(out fld) && fld.Name == "TargetLockAmmo"))
-                {
-                    c.Next!.OpCode = CecilOpCodes.Call;
-                    c.Next.Operand = il.Import(typeof(ModPackFixesCalamity).GetMethod(nameof(GetSharedEmptyAmmo), AnyFlags)!);
-                    replaced++;
-                }
-                return replaced == 1;
-            },
-            config: order);
-
-        if (res.Hook is not null)
-        {
-            created.Add(res.Hook);
-            return true;
-        }
-        return false;
-    }
-
-    private static Item GetSharedEmptyAmmo() => _sharedEmptyAmmo ??= new Item();
 }

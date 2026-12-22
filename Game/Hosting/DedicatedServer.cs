@@ -73,16 +73,18 @@ internal static class DedicatedServer
             var elapsed = Stopwatch.StartNew();
             string stage = Lang.menu[8].Value;
             int pid = await Task.Run(() => StartService(request)).ConfigureAwait(false);
-            if (pid <= 0) throw new InvalidOperationException("无法启动服务器。若刚刚关闭房间，请稍后重试。");
+            if (pid <= 0) throw new InvalidOperationException(PatchText.Get("StartFailed"));
             server = Process.GetProcessById(pid);
             while (true)
             {
                 var signal = File.ReadAllBytes(path);
                 if (signal.Length > 0 && signal[0] == 0)
-                    throw new IOException("服务器无法监听所选端口，请更换端口后重试。");
-                if (server.HasExited) throw new IOException("服务器在连接前退出，请查看 dotnet-server.log。");
+                    throw new IOException(PatchText.Get("ListenFailed"));
+                if (server.HasExited) throw new IOException(PatchText.Get("ExitBeforeConnect"));
                 if (signal.Length == 0 && File.Exists(path + ".progress"))
                     stage = File.ReadAllText(path + ".progress");
+                if (elapsed.Elapsed >= TimeSpan.FromMinutes(5))
+                    throw new TimeoutException(PatchText.Get("StartupTimeout"));
                 bool waiting = await Main.RunOnMainThread(() => {
                     if (pendingStartup != id || !Main.gameMenu || Main.menuMode != WaitingMenu) return false;
                     if (signal.Length == 0)
@@ -123,7 +125,7 @@ internal static class DedicatedServer
                     if (LocalServer.GetValue(null) != server || !Main.gameMenu || Main.menuMode != 14) return;
                     LocalServer.SetValue(null, null);
                     Netplay.Disconnect = true;
-                    Utils.ShowFancyErrorMessage("连接世界前服务器已退出，请查看 dotnet-server.log。", 0);
+                    Utils.ShowFancyErrorMessage(PatchText.Get("ExitBeforeEnter"), 0);
                 });
             }
         }

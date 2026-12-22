@@ -1,6 +1,11 @@
 using System;
 using System.Reflection;
+using Microsoft.Xna.Framework;
 using Terraria;
+using Terraria.Chat;
+using Terraria.Enums;
+using Terraria.GameContent.Achievements;
+using Terraria.GameContent.Events;
 using Terraria.ID;
 using Terraria.Localization;
 
@@ -37,18 +42,30 @@ internal static class HostInteractionPatches
         // Our local player has no receiving client to materialize its copy.
         if (HostSession.IsHosting && type == MessageID.InstancedItem && to == Main.myPlayer)
         {
+            if (number < 0 || number >= Main.maxItems)
+                return;
             Item source = Main.item[number];
+            if (source == null || !source.active || source.IsAir)
+                return;
             int slot = Item.NewItem(source.GetSource_FromThis(), source.Center, source, noBroadcast: true);
-            if (slot < Main.maxItems)
+            if (slot >= 0 && slot < Main.maxItems)
             {
                 Item drop = Main.item[slot];
+                drop.instanced = true;
                 drop.playerIndexTheItemIsReservedFor = to;
-                drop.keepTime = Main.timeItemSlotCannotBeReusedFor[number];
-                orig(MessageID.SyncItem, -1, -1, null, slot, 0, 0, 0, 0, 0, 0);
-                orig(MessageID.ItemOwner, -1, -1, null, slot, 0, 0, 0, 0, 0, 0);
+                int lockTime = Main.timeItemSlotCannotBeReusedFor[number];
+                drop.keepTime = lockTime;
+                // Protect the host's personal loot bag from 400-item slot recycling during boss fights.
+                Main.timeItemSlotCannotBeReusedFor[slot] = lockTime;
             }
             return;
         }
+        // Host's private instanced loot bags live in the shared Main.item[] array;
+        // never broadcast their world-item updates/ownership to remote guests.
+        if (HostSession.IsHosting && number >= 0 && number < Main.maxItems &&
+            Main.item[number] is { instanced: true } &&
+            ShouldSuppressInstancedItemBroadcast(type, number, Main.maxItems, isInstanced: true))
+            return;
         // TrySyncingMyPlayer ends inventory deltas with this client-to-server
         // acknowledgement. The shared host inventory already is authoritative;
         // guests have no handler for packet 138 and must only receive the deltas.
@@ -67,6 +84,128 @@ internal static class HostInteractionPatches
             orig(MessageID.SyncPlayerChestIndex, -1, Main.myPlayer, null, Main.myPlayer, Main.LocalPlayer.chest, 0, 0, 0, 0, 0);
             return;
         }
+        // Packet 61 is client-to-server only; guests ignore it and LocalHostSocket drops it.
+        // Execute the exact server-side boss/event/license handler locally for the integrated host.
+        if (HostSession.IsHosting && type == MessageID.SpawnBossUseLicenseStartEvent)
+        {
+            HandleSpawnBossUseLicenseStartEvent(number, (int)n2);
+            return;
+        }
         orig(type, to, ignore, text, number, n2, n3, n4, n5, n6, n7);
+    }
+
+    internal static bool ShouldSuppressInstancedItemBroadcast(int messageType, int itemIndex, int maxItems, bool isInstanced) =>
+        isInstanced && itemIndex >= 0 && itemIndex < maxItems &&
+        messageType is MessageID.SyncItem or MessageID.ItemOwner or MessageID.SyncItemsWithShimmer or MessageID.SyncItemCannotBeTakenByEnemies;
+
+    internal static bool IsValidSpawnPlayerIndex(int playerIndex, int maxPlayers) =>
+        playerIndex >= 0 && playerIndex < maxPlayers;
+
+    internal static void HandleSpawnBossUseLicenseStartEvent(int playerIndex, int actionType)
+    {
+        if (actionType >= 0 && actionType < NPCID.Sets.MPAllowedEnemies.Length && NPCID.Sets.MPAllowedEnemies[actionType])
+        {
+            if (IsValidSpawnPlayerIndex(playerIndex, Main.maxPlayers) && Main.player[playerIndex]?.active == true && !NPC.AnyNPCs(actionType))
+                NPC.SpawnOnPlayer(playerIndex, actionType);
+            return;
+        }
+
+        switch (actionType)
+        {
+            case -4:
+                if (!Main.dayTime && !DD2Event.Ongoing)
+                {
+                    ChatHelper.BroadcastChatMessage(NetworkText.FromKey(Lang.misc[31].Key), new Color(50, 255, 130));
+                    Main.startPumpkinMoon();
+                    NetMessage.TrySendData(MessageID.WorldData);
+                    NetMessage.TrySendData(MessageID.InvasionProgressReport, -1, -1, null, 0, 1f, 2f, 1f);
+                }
+                break;
+            case -5:
+                if (!Main.dayTime && !DD2Event.Ongoing)
+                {
+                    ChatHelper.BroadcastChatMessage(NetworkText.FromKey(Lang.misc[34].Key), new Color(50, 255, 130));
+                    Main.startSnowMoon();
+                    NetMessage.TrySendData(MessageID.WorldData);
+                    NetMessage.TrySendData(MessageID.InvasionProgressReport, -1, -1, null, 0, 1f, 1f, 1f);
+                }
+                break;
+            case -6:
+                if (Main.dayTime && !Main.eclipse)
+                {
+                    string key = Main.remixWorld ? Lang.misc[106].Key : Lang.misc[20].Key;
+                    ChatHelper.BroadcastChatMessage(NetworkText.FromKey(key), new Color(50, 255, 130));
+                    Main.eclipse = true;
+                    NetMessage.TrySendData(MessageID.WorldData);
+                }
+                break;
+            case -7:
+                Main.invasionDelay = 0;
+                Main.StartInvasion(InvasionID.MartianMadness);
+                NetMessage.TrySendData(MessageID.WorldData);
+                NetMessage.TrySendData(MessageID.InvasionProgressReport, -1, -1, null, 0, 1f, Main.invasionType + 3);
+                break;
+            case -8:
+                if (NPC.downedGolemBoss && Main.hardMode && !NPC.AnyDanger() && !NPC.AnyoneNearCultists())
+                {
+                    WorldGen.StartImpendingDoom(720);
+                    NetMessage.TrySendData(MessageID.WorldData);
+                }
+                break;
+            case -10:
+                if (!Main.dayTime && !Main.bloodMoon)
+                {
+                    ChatHelper.BroadcastChatMessage(NetworkText.FromKey(Lang.misc[8].Key), new Color(50, 255, 130));
+                    Main.bloodMoon = true;
+                    if (Main.GetMoonPhase() == MoonPhase.Empty)
+                        Main.moonPhase = 5;
+                    AchievementsHelper.NotifyProgressionEvent(4);
+                    NetMessage.TrySendData(MessageID.WorldData);
+                }
+                break;
+            case -11:
+                ChatHelper.BroadcastChatMessage(NetworkText.FromKey("Misc.CombatBookUsed"), new Color(50, 255, 130));
+                NPC.combatBookWasUsed = true;
+                NetMessage.TrySendData(MessageID.WorldData);
+                break;
+            case -12:
+                NPC.UnlockOrExchangePet(ref NPC.boughtCat, 637, "Misc.LicenseCatUsed", actionType);
+                break;
+            case -13:
+                NPC.UnlockOrExchangePet(ref NPC.boughtDog, 638, "Misc.LicenseDogUsed", actionType);
+                break;
+            case -14:
+                NPC.UnlockOrExchangePet(ref NPC.boughtBunny, 656, "Misc.LicenseBunnyUsed", actionType);
+                break;
+            case -15:
+                NPC.UnlockOrExchangePet(ref NPC.unlockedSlimeBlueSpawn, 670, "Misc.LicenseSlimeUsed", actionType);
+                break;
+            case -16:
+                if (IsValidSpawnPlayerIndex(playerIndex, Main.maxPlayers) && Main.player[playerIndex]?.active == true)
+                    NPC.SpawnMechQueen(playerIndex);
+                break;
+            case -17:
+                ChatHelper.BroadcastChatMessage(NetworkText.FromKey("Misc.CombatBookVolumeTwoUsed"), new Color(50, 255, 130));
+                NPC.combatBookVolumeTwoWasUsed = true;
+                NetMessage.TrySendData(MessageID.WorldData);
+                break;
+            case -18:
+                ChatHelper.BroadcastChatMessage(NetworkText.FromKey("Misc.PeddlersSatchelUsed"), new Color(50, 255, 130));
+                NPC.peddlersSatchelWasUsed = true;
+                NetMessage.TrySendData(MessageID.WorldData);
+                break;
+            default:
+                if (actionType < 0)
+                {
+                    int invasionType = actionType > -InvasionID.Count ? -actionType : 1;
+                    if (invasionType > 0 && Main.invasionType == 0)
+                    {
+                        Main.invasionDelay = 0;
+                        Main.StartInvasion(invasionType);
+                    }
+                    NetMessage.TrySendData(MessageID.InvasionProgressReport, -1, -1, null, 0, 1f, Main.invasionType + 3);
+                }
+                break;
+        }
     }
 }

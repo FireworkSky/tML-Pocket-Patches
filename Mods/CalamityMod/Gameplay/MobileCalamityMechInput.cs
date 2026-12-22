@@ -1,7 +1,6 @@
 using MobileLauncher.Patches;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
-using Microsoft.Xna.Framework.Input.Touch;
 using Terraria;
 using Terraria.ModLoader;
 
@@ -15,29 +14,35 @@ public sealed class MobileCalamityMechInput : MobileSystem
 	private static Projectile pendingPanel;
 	private static int pendingIdentity;
 	private static Vector2 pendingOffset;
+	private static bool drawHookAttached;
 
 	private static bool HasActiveMech() => mechType > 0 && Main.LocalPlayer.ownedProjectileCounts[mechType] > 0;
+
+	private static void SyncDrawHook(bool needed)
+	{
+		if (needed == drawHookAttached) return;
+		if (needed) On_Main.DrawProj += DrawPanel;
+		else On_Main.DrawProj -= DrawPanel;
+		drawHookAttached = needed;
+	}
 
 	public override void PostSetupContent()
 	{
 		if (Main.dedServ || !ModLoader.HasMod("CalamityMod")) return;
 		MobileJoystickInput.InputReset += Reset;
-		MobileJoystickInput.ReadModContacts += HandleContacts;
 		MobileWorldInteraction.InteractOnPressOnly.Add(HasActiveMech);
 		if (ModContent.TryFind("CalamityMod", "GiantIbanRobotOfDoom", out ModProjectile mech)) mechType = mech.Type;
 		if (ModContent.TryFind("CalamityMod", "AndromedaUI_Background", out ModProjectile panel))
 			panelType = panel.Type;
 		if (ModContent.TryFind("CalamityMod", "ExoskeletonPanel", out ModProjectile exoPanel))
 			exoPanelType = exoPanel.Type;
-		if (panelType > 0 || exoPanelType > 0) On_Main.DrawProj += DrawPanel;
 	}
 
 	public override void Unload()
 	{
 		MobileJoystickInput.InputReset -= Reset;
-		MobileJoystickInput.ReadModContacts -= HandleContacts;
 		MobileWorldInteraction.InteractOnPressOnly.Remove(HasActiveMech);
-		if (panelType > 0 || exoPanelType > 0) On_Main.DrawProj -= DrawPanel;
+		SyncDrawHook(false);
 		Reset();
 		mechType = panelType = exoPanelType = 0;
 	}
@@ -46,6 +51,7 @@ public sealed class MobileCalamityMechInput : MobileSystem
 	{
 		pendingPanel = null;
 		contactId = NoContact;
+		SyncDrawHook(false);
 	}
 
 	private static bool IsLocalPanel(Projectile panel) => panel.active && panel.owner == Main.myPlayer
@@ -74,11 +80,12 @@ public sealed class MobileCalamityMechInput : MobileSystem
 		}
 		bool hasPanel = (panelType > 0 && Main.LocalPlayer.ownedProjectileCounts[panelType] > 0)
 			|| (exoPanelType > 0 && Main.LocalPlayer.ownedProjectileCounts[exoPanelType] > 0);
+		SyncDrawHook(hasPanel || pendingPanel != null);
 		if (!hasPanel || pendingPanel != null) return false;
 
 		for (int index = 0; index < contacts.Count; index++) {
 			MobileTouchContact touch = contacts[index];
-			if (touch.Id < 0 || MobileJoystickInput.ButtonOwnsContact(touch.Id) || touch.State != TouchLocationState.Pressed) continue;
+			if (touch.Id < 0 || MobileJoystickInput.ButtonOwnsContact(touch.Id) || touch.State != TouchPhase.Pressed) continue;
 			Vector2 world = MobileWorldInteraction.ToWorld(touch.Position);
 			foreach (Projectile panel in Main.ActiveProjectiles) {
 				if (!IsLocalPanel(panel)) continue;

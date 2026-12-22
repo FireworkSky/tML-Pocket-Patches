@@ -10,6 +10,8 @@ using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.DataStructures;
+using Terraria.ID;
+using Terraria.GameContent;
 using Terraria.Graphics.Renderers;
 
 namespace MobileLauncher.Patches.Performance;
@@ -48,12 +50,28 @@ public static class ParticleBudgetPatch
     private delegate void GoreUpdateHook(GoreUpdateOrig orig, Gore self);
 
     private static int _configuredDustBudget;
-    private static int _savedVanillaMaxDustToDraw;
-    private static int _lastAppliedDustCap;
+    private static int _effectiveDustBudget;
+    private static bool _dustCullEnabled;
+    private static bool _budgetCountedThisTick;
     private static string _thermalStepDownMode = PerfConfig.ThermalModeOff;
     private static bool _lowEndMargins;
     private static Func<AndroidThermalPressure>? _getThermalPressure;
     private static AndroidThermalPressure _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+    private static int _lastObservedActiveDust = -1;
+    private static int _dustSpawnedSinceCull;
+    private static bool _viewportCacheInitialized;
+    private static bool _cachedViewportValid;
+    private static bool _cachedHasCamera;
+    private static float _cachedScreenX;
+    private static float _cachedScreenY;
+    private static int _cachedScreenWidth;
+    private static int _cachedScreenHeight;
+    private static float _cachedZoomX;
+    private static float _cachedZoomY;
+    private static float _cachedViewportLeft;
+    private static float _cachedViewportTop;
+    private static float _cachedViewportWidth;
+    private static float _cachedViewportHeight;
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config, Func<AndroidThermalPressure> getThermalPressure)
     {
@@ -74,8 +92,8 @@ public static class ParticleBudgetPatch
         }
 
         _configuredDustBudget = config.MaxActiveDustBudget;
-        _savedVanillaMaxDustToDraw = 0;
-        _lastAppliedDustCap = 0;
+        _effectiveDustBudget = config.MaxActiveDustBudget;
+        _dustCullEnabled = needDustCull;
         _thermalStepDownMode = thermalMode;
         _lowEndMargins = config.LowEndCullMargins;
         _getThermalPressure = getThermalPressure;
@@ -93,7 +111,7 @@ public static class ParticleBudgetPatch
                     hookOrder));
             }
 
-            if (needDustCull)
+            if (needDustCull || needDustBudget)
             {
                 created.Add(new Hook(
                     PerfPatchManager.Method(
@@ -103,7 +121,17 @@ public static class ParticleBudgetPatch
                         typeof(float), typeof(float), typeof(int), typeof(Color), typeof(float)),
                     (NewDustHook)OnNewDust,
                     hookOrder));
+            }
 
+            if (needDustCull)
+            {
+                // Vanilla has another viewport check inside NewDust. Preserve its
+                // allocation logic while allowing repositioned and modded spawns.
+                var viewport = IlConflictGuard.TryInstallILHook("ParticleBudget.DustViewport",
+                    PerfPatchManager.Method(typeof(Dust), nameof(Dust.NewDust), typeof(Vector2), typeof(int),
+                        typeof(int), typeof(int), typeof(float), typeof(float), typeof(int), typeof(Color), typeof(float)),
+                    TryPatchDustViewport, skipIfExternalILHook: false, config: hookOrder);
+                if (viewport.Hook is not null) created.Add(viewport.Hook);
                 created.Add(new Hook(
                     PerfPatchManager.Method(typeof(Dust), nameof(Dust.UpdateDust)),
                     (UpdateDustHook)OnUpdateDust,
@@ -228,13 +256,27 @@ public static class ParticleBudgetPatch
         (dustType >= 130 && dustType <= 134) ||
         (dustType >= 219 && dustType <= 223) ||
         dustType == 226 ||
-        dustType == 278
+        dustType == 278 ||
+        dustType >= DustID.Count
             ? SpecialDustCullMargin
             : (_lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin);
 
+    internal static bool ShouldRunPreUpdateDustCull(int prevActiveDust, int limit, uint gameUpdateCount)
+    {
+        if (limit <= 0 || prevActiveDust <= 0)
+        {
+            return false;
+        }
+
+        int highPressureThreshold = Math.Max(128, limit / 2);
+        return prevActiveDust >= highPressureThreshold || (gameUpdateCount & 3u) == 0u;
+    }
+
     internal static bool TryGetViewport(out float left, out float top, out float width, out float height)
     {
-        if (Main.screenWidth <= 0 || Main.screenHeight <= 0)
+        int sw = Main.screenWidth;
+        int sh = Main.screenHeight;
+        if (sw <= 0 || sh <= 0)
         {
             left = 0f;
             top = 0f;
@@ -243,9 +285,31 @@ public static class ParticleBudgetPatch
             return false;
         }
 
-        if (Main.Camera is not null && Main.GameViewMatrix is not null)
+        float sx = Main.screenPosition.X;
+        float sy = Main.screenPosition.Y;
+        bool hasCamera = Main.Camera is not null && Main.GameViewMatrix is not null;
+        float zoomX = hasCamera ? Main.GameViewMatrix!.Zoom.X : 1f;
+        float zoomY = hasCamera ? Main.GameViewMatrix!.Zoom.Y : 1f;
+
+        if (_viewportCacheInitialized &&
+            _cachedHasCamera == hasCamera &&
+            _cachedScreenX == sx &&
+            _cachedScreenY == sy &&
+            _cachedScreenWidth == sw &&
+            _cachedScreenHeight == sh &&
+            _cachedZoomX == zoomX &&
+            _cachedZoomY == zoomY)
         {
-            Vector2 scaledSize = Main.Camera.ScaledSize;
+            left = _cachedViewportLeft;
+            top = _cachedViewportTop;
+            width = _cachedViewportWidth;
+            height = _cachedViewportHeight;
+            return _cachedViewportValid;
+        }
+
+        if (hasCamera)
+        {
+            Vector2 scaledSize = Main.Camera!.ScaledSize;
             if (scaledSize.X > 0f && scaledSize.Y > 0f)
             {
                 Vector2 scaledPos = Main.Camera.ScaledPosition;
@@ -253,15 +317,46 @@ public static class ParticleBudgetPatch
                 top = scaledPos.Y;
                 width = scaledSize.X;
                 height = scaledSize.Y;
+                CacheViewport(hasCamera, sx, sy, sw, sh, zoomX, zoomY, left, top, width, height, valid: true);
                 return true;
             }
         }
 
-        left = Main.screenPosition.X;
-        top = Main.screenPosition.Y;
-        width = Main.screenWidth;
-        height = Main.screenHeight;
+        left = sx;
+        top = sy;
+        width = sw;
+        height = sh;
+        CacheViewport(hasCamera, sx, sy, sw, sh, zoomX, zoomY, left, top, width, height, valid: true);
         return true;
+    }
+
+    private static void CacheViewport(
+        bool hasCamera,
+        float sx,
+        float sy,
+        int sw,
+        int sh,
+        float zoomX,
+        float zoomY,
+        float left,
+        float top,
+        float width,
+        float height,
+        bool valid)
+    {
+        _cachedHasCamera = hasCamera;
+        _cachedScreenX = sx;
+        _cachedScreenY = sy;
+        _cachedScreenWidth = sw;
+        _cachedScreenHeight = sh;
+        _cachedZoomX = zoomX;
+        _cachedZoomY = zoomY;
+        _cachedViewportLeft = left;
+        _cachedViewportTop = top;
+        _cachedViewportWidth = width;
+        _cachedViewportHeight = height;
+        _cachedViewportValid = valid;
+        _viewportCacheInitialized = true;
     }
 
     internal static bool IsPointWithinPaddedBounds(
@@ -301,26 +396,8 @@ public static class ParticleBudgetPatch
         {
             AndroidThermalPressure pressure = _getThermalPressure?.Invoke() ?? AndroidThermalPressure.Normal;
             int effective = ComputeEffectiveDustBudget(_configuredDustBudget, _thermalStepDownMode, pressure);
-            if (effective > 0)
-            {
-                if (_savedVanillaMaxDustToDraw <= 0 || Main.maxDustToDraw != _lastAppliedDustCap)
-                {
-                    _savedVanillaMaxDustToDraw = Main.maxDustToDraw;
-                }
-
-                int target = Math.Min(_savedVanillaMaxDustToDraw, effective);
-                if (Main.maxDustToDraw != target)
-                {
-                    Main.maxDustToDraw = target;
-                }
-
-                _lastAppliedDustCap = target;
-            }
-            else if (_savedVanillaMaxDustToDraw > 0 && Main.maxDustToDraw == _lastAppliedDustCap)
-            {
-                Main.maxDustToDraw = _savedVanillaMaxDustToDraw;
-                _lastAppliedDustCap = 0;
-            }
+            _effectiveDustBudget = effective;
+            _budgetCountedThisTick = false;
 
             if (!string.Equals(_thermalStepDownMode, PerfConfig.ThermalModeOff, StringComparison.Ordinal) &&
                 pressure != _lastLoggedThermalPressure)
@@ -332,6 +409,23 @@ public static class ParticleBudgetPatch
 
         orig(main, sw);
     }
+
+    internal static bool TryPatchDustViewport(ILContext il)
+    {
+        var c = new ILCursor(il);
+        if (!c.TryGotoNext(MoveType.After, i => i.MatchCall<Rectangle>(nameof(Rectangle.Intersects)) &&
+                i.Operand is MethodReference m && m.ReturnType.MetadataType == MetadataType.Boolean))
+            return false;
+
+        c.Emit(OpCodes.Ldarg_0);
+        c.Emit(OpCodes.Ldarg_3);
+        c.Emit(OpCodes.Call, il.Import(PerfPatchManager.Method(typeof(ParticleBudgetPatch), nameof(AcceptDustViewport),
+            typeof(bool), typeof(Vector2), typeof(int))));
+        return true;
+    }
+
+    internal static bool AcceptDustViewport(bool vanilla, Vector2 position, int type) =>
+        vanilla || position == Vector2.Zero || type >= DustID.Count;
 
     private static int OnNewDust(
         NewDustOrig orig,
@@ -345,10 +439,11 @@ public static class ParticleBudgetPatch
         Color newColor,
         float scale)
     {
-        if (!Main.gameMenu &&
+        bool dummySpawn = position == Vector2.Zero;
+        if (_dustCullEnabled && !dummySpawn && !Main.gameMenu &&
             !Main.gamePaused &&
             !WorldGen.gen &&
-            Main.netMode != 2 &&
+            !Main.dedServ &&
             TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             float margin = GetDustCullMargin(type);
@@ -358,31 +453,77 @@ public static class ParticleBudgetPatch
             }
         }
 
-        return orig(position, width, height, type, speedX, speedY, alpha, newColor, scale);
+        // Count only on reaching the estimated limit, at most once per world tick.
+        // Successful spawns update the upper bound in O(1), including during bursts.
+        if (_effectiveDustBudget is > 0 and < Main.maxDust && Main.dust is not null &&
+            IsDustBudgetFull(Main.dust, _effectiveDustBudget, ref _lastObservedActiveDust,
+                ref _dustSpawnedSinceCull, ref _budgetCountedThisTick))
+        {
+            return Main.maxDust;
+        }
+
+        int index = orig(position, width, height, type, speedX, speedY, alpha, newColor, scale);
+        if (index < Main.maxDust)
+        {
+            _dustSpawnedSinceCull++;
+        }
+
+        return index;
+    }
+
+    internal static bool IsDustBudgetFull(Dust[] dusts, int budget, ref int observed, ref int spawned, ref bool counted)
+    {
+        if (!counted && (observed < 0 || observed + spawned >= budget))
+        {
+            observed = 0;
+            int limit = Math.Min(dusts.Length, Main.maxDust);
+            for (int i = 0; i < limit; i++)
+            {
+                if (dusts[i]?.active == true) observed++;
+            }
+            counted = true;
+            spawned = 0;
+        }
+        return observed + spawned >= budget;
     }
 
     private static void OnUpdateDust(UpdateDustOrig orig)
     {
         if (!Main.gameMenu &&
             !Main.gamePaused &&
-            Main.netMode != 2 &&
-            Main.dust is not null &&
-            TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+            !Main.dedServ &&
+            Main.dust is not null)
         {
             int limit = Math.Min(Main.maxDustToDraw, Main.dust.Length);
-            for (int i = 0; i < limit; i++)
+            int estimatedActive = _lastObservedActiveDust < 0
+                ? limit
+                : _lastObservedActiveDust + _dustSpawnedSinceCull;
+            if (ShouldRunPreUpdateDustCull(estimatedActive, limit, Main.GameUpdateCount) &&
+                TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
             {
-                Dust? d = Main.dust[i];
-                if (d is null || !d.active)
+                int remainingActive = 0;
+                for (int i = 0; i < limit; i++)
                 {
-                    continue;
+                    Dust? d = Main.dust[i];
+                    if (d is null || !d.active)
+                    {
+                        continue;
+                    }
+
+                    float margin = GetDustCullMargin(d.type) + 16f * Math.Max(0f, d.scale - 1f) + Math.Max(Math.Abs(d.velocity.X), Math.Abs(d.velocity.Y));
+                    if (!IsPointWithinPaddedBounds(d.position, vLeft, vTop, vWidth, vHeight, margin))
+                    {
+                        d.active = false;
+                    }
+                    else
+                    {
+                        remainingActive++;
+                    }
                 }
 
-                float margin = GetDustCullMargin(d.type);
-                if (!IsPointWithinPaddedBounds(d.position, vLeft, vTop, vWidth, vHeight, margin))
-                {
-                    d.active = false;
-                }
+                _budgetCountedThisTick = true;
+                _lastObservedActiveDust = remainingActive;
+                _dustSpawnedSinceCull = 0;
             }
         }
 
@@ -410,7 +551,9 @@ public static class ParticleBudgetPatch
             }
 
             if (particle is ABasicParticle basic &&
-                !IsPointWithinPaddedBounds(basic.LocalPosition, vLeft, vTop, vWidth, vHeight, _lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin))
+                CanCullParticle(basic) &&
+                !IsPointWithinPaddedBounds(basic.LocalPosition + self.Settings.AnchorPosition, vLeft, vTop, vWidth, vHeight,
+                    _lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin))
             {
                 continue;
             }
@@ -427,13 +570,14 @@ public static class ParticleBudgetPatch
         int type,
         float scale)
     {
-        if (type > 0 &&
+        if (type > 0 && position != Vector2.Zero &&
             !Main.gameMenu &&
             !Main.gamePaused &&
             !WorldGen.gen &&
-            Main.netMode != 2 &&
+            !Main.dedServ &&
             TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight) &&
-            !IsPointWithinPaddedBounds(position, vLeft, vTop, vWidth, vHeight, _lowEndMargins ? LowEndGoreSpawnMargin : GoreSpawnMargin))
+            !IsPointWithinPaddedBounds(position, vLeft, vTop, vWidth, vHeight,
+                (_lowEndMargins ? LowEndGoreSpawnMargin : GoreSpawnMargin) * Math.Max(1f, scale)))
         {
             return Main.maxGore;
         }
@@ -446,18 +590,18 @@ public static class ParticleBudgetPatch
         if (self.active &&
             !Main.gameMenu &&
             !Main.gamePaused &&
-            Main.netMode != 2 &&
+            !Main.dedServ &&
             TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             float deactivateMargin = _lowEndMargins ? LowEndGoreDeactivateMargin : GoreDeactivateMargin;
             float updateMargin = _lowEndMargins ? LowEndGoreUpdateMargin : GoreUpdateMargin;
-            if (!IsPointWithinPaddedBounds(self.position, vLeft, vTop, vWidth, vHeight, deactivateMargin))
+            if (!IsGoreVisible(self, vLeft, vTop, vWidth, vHeight, deactivateMargin))
             {
                 self.active = false;
                 return;
             }
 
-            if (!IsPointWithinPaddedBounds(self.position, vLeft, vTop, vWidth, vHeight, updateMargin))
+            if (!IsGoreVisible(self, vLeft, vTop, vWidth, vHeight, updateMargin))
             {
                 self.timeLeft -= 2;
                 if (self.timeLeft <= 0)
@@ -513,6 +657,21 @@ public static class ParticleBudgetPatch
         return true;
     }
 
+    internal static bool IsGoreVisible(Gore gore, float left, float top, float width, float height, float margin)
+    {
+        // Avoid loading textures just to cull. AABBRectangle uses the current
+        // source frame and scale, but returns a 1x1 origin box before loading.
+        var assets = TextureAssets.Gore;
+        if (assets is null || (uint)gore.type >= (uint)assets.Length || assets[gore.type]?.IsLoaded != true)
+            return true;
+        Rectangle bounds = gore.AABBRectangle;
+        return IsRectWithinPaddedBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height, left, top, width, height, margin);
+    }
+
+    internal static bool CanCullParticle(ABasicParticle particle) =>
+        particle.GetType().Assembly == typeof(ABasicParticle).Assembly &&
+        Math.Abs(particle.Scale.X) <= 1f && Math.Abs(particle.Scale.Y) <= 1f;
+
     private static bool ShouldDrawGore(int index)
     {
         Gore[]? gores = Main.gore;
@@ -532,32 +691,24 @@ public static class ParticleBudgetPatch
             return true;
         }
 
-        return IsRectWithinPaddedBounds(
-            gore.position.X,
-            gore.position.Y,
-            128,
-            128,
-            vLeft,
-            vTop,
-            vWidth,
-            vHeight,
+        return IsGoreVisible(gore, vLeft, vTop, vWidth, vHeight,
             _lowEndMargins ? LowEndGoreDrawMargin : GoreDrawMargin);
     }
 
     private static void ResetState()
     {
-        if (_savedVanillaMaxDustToDraw > 0 && Main.maxDustToDraw == _lastAppliedDustCap)
-        {
-            Main.maxDustToDraw = _savedVanillaMaxDustToDraw;
-        }
-
         _configuredDustBudget = 0;
-        _savedVanillaMaxDustToDraw = 0;
-        _lastAppliedDustCap = 0;
+        _effectiveDustBudget = 0;
+        _dustCullEnabled = false;
+        _budgetCountedThisTick = false;
         _thermalStepDownMode = PerfConfig.ThermalModeOff;
         _lowEndMargins = false;
         _getThermalPressure = null;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+        _lastObservedActiveDust = -1;
+        _dustSpawnedSinceCull = 0;
+        _viewportCacheInitialized = false;
+        _cachedViewportValid = false;
     }
 
     private sealed class StateResetDisposable : IDisposable

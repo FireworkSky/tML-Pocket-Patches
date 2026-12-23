@@ -172,7 +172,7 @@ public static class TileDrawBatchPatch
             }
 
             int loaderMasks = InstallLoaderDrawHookBitmasks(created, hookOrder);
-            bool musicMaskActive = TryInstallSceneMetricsMusicGuard(created, hookOrder);
+            bool musicMaskActive = !SceneMetricsFastPathPatch.IsActive && TryInstallSceneMetricsMusicGuard(created, hookOrder);
 
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(

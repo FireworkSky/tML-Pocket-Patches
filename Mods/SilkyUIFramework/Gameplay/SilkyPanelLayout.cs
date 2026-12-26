@@ -284,16 +284,16 @@ public sealed partial class MobileExternalUiSystem
 			}
 			var point = SilkyScreenPoint(ui, screen);
 			var last = SilkyScreenPoint(ui, previous);
-			Main.mouseX = (int)point.X; Main.mouseY = (int)point.Y;
-			Main.lastMouseX = (int)last.X; Main.lastMouseY = (int)last.Y;
+			Main.mouseX = (int)MathF.Round(point.X); Main.mouseY = (int)MathF.Round(point.Y);
+			Main.lastMouseX = (int)MathF.Round(last.X); Main.lastMouseY = (int)MathF.Round(last.Y);
 			return;
 		}
 		var t = SilkyTransform(ui);
 		if (t == LegacyUiTransform.Identity) return;
 		var now = t.Placement.Inverse(new Vector2(Main.mouseX, Main.mouseY));
 		var priorPoint = t.Placement.Inverse(new Vector2(Main.lastMouseX, Main.lastMouseY));
-		Main.mouseX = (int)now.X; Main.mouseY = (int)now.Y;
-		Main.lastMouseX = (int)priorPoint.X; Main.lastMouseY = (int)priorPoint.Y;
+		Main.mouseX = (int)MathF.Round(now.X); Main.mouseY = (int)MathF.Round(now.Y);
+		Main.lastMouseX = (int)MathF.Round(priorPoint.X); Main.lastMouseY = (int)MathF.Round(priorPoint.Y);
 	}
 
 	private static void UpdateSilkyManager<T>(Action<T, GameTime> next, T manager, GameTime time) where T : class

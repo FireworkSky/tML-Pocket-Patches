@@ -48,6 +48,29 @@ public static class AdpfPatch
     private static long _windowMaxNanos;
     private static long _smoothedFrameNanos;
     private static int _governorState; // 0 = Cool, 1 = Warm, 2 = Hot
+    private static bool _ignoreHeadroomGovernor;
+
+    internal static bool IsLoading =>
+        Volatile.Read(ref _loadingDepth) > 0 || Volatile.Read(ref _modLoadingDepth) > 0;
+
+    internal static bool ShouldIgnoreHeadroomGovernor(string? performanceProfile) =>
+        string.Equals(performanceProfile, "ultra", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(performanceProfile, "max", StringComparison.OrdinalIgnoreCase);
+
+    internal static int ResolveAdpfTargetFps(int activeTargetFps, bool preferMaxThroughput = false)
+    {
+        // Keep uncapped ADPF work targets anchored at 120 Hz (8.33 ms): reporting 240 Hz (4.17 ms)
+        // on 9 ms mid-range mobile frames creates a constant >2x PowerHAL error that elevates SoC
+        // thermal headroom (+0.03-0.04) and accelerates hardware thermal clamping.
+        _ = preferMaxThroughput;
+        return activeTargetFps == 0 ? 120 : activeTargetFps;
+    }
+
+    internal static long ResolveSpikeThresholdNanos(int activeTargetFps, long budgetNanos)
+    {
+        _ = activeTargetFps;
+        return Math.Min(SpikeThresholdNanos, budgetNanos * 85 / 100);
+    }
 
     public static AndroidThermalPressure CurrentThermalPressure =>
         _bridge?.GetThermalPressure() ?? AndroidThermalPressure.Normal;
@@ -71,9 +94,14 @@ public static class AdpfPatch
     internal static float LastSmoothedFrameMs =>
         (float)(Volatile.Read(ref _smoothedFrameNanos) / 1_000_000.0);
 
-    internal static int StepThermalGovernor(int currentState, float headroom, AndroidThermalPressure fallbackPressure, bool frameOverBudget)
+    internal static int StepThermalGovernor(
+        int currentState,
+        float headroom,
+        AndroidThermalPressure fallbackPressure,
+        bool frameOverBudget,
+        bool ignoreHeadroom = false)
     {
-        if (float.IsNaN(headroom) || headroom < 0f)
+        if (ignoreHeadroom || float.IsNaN(headroom) || headroom < 0f)
         {
             return fallbackPressure switch
             {
@@ -134,6 +162,8 @@ public static class AdpfPatch
                 _bridge = bridge;
                 _frameTimingEnabled = adpfEnabled;
                 _gameStateEnabled = adpfEnabled;
+                _ignoreHeadroomGovernor = ShouldIgnoreHeadroomGovernor(
+                    Environment.GetEnvironmentVariable("TML_PERFORMANCE_PROFILE"));
                 _framesSinceReport = 0;
                 _windowMaxNanos = 0;
                 _frameWorkStartTimestamp = 0;
@@ -175,6 +205,7 @@ public static class AdpfPatch
             _windowMaxNanos = 0;
             _frameWorkStartTimestamp = 0;
             _loadingDepth = 0;
+            _modLoadingDepth = 0;
             toDispose = Hooks.AsEnumerable().Reverse().ToList();
             Hooks.Clear();
         }
@@ -219,23 +250,31 @@ public static class AdpfPatch
             _windowMaxNanos = actualNanos;
         }
 
-        // Report every 4th frame (window peak) or immediately on a spike (>=85% of budget, capped at 14 ms)
-        // so ADPF PowerHAL boosts promptly instead of under-clocking on multi-update frames.
-        int targetFps = FrameRate.Patcher.ActiveTargetFps;
-        if (targetFps == 0) targetFps = 120; // Retain the high-refresh CPU work budget for uncapped rendering.
-        long targetNanos = (1_000_000_000L + targetFps / 2) / targetFps;
+        // Report every 4th frame (window peak) or immediately when >=85% of budget (capped at 14 ms);
+        // on uncapped sessions (~9 ms frames vs 7.08 ms threshold) this sends per-frame hints like 0.2.1.50
+        // so ADPF PowerHAL maintains steady CPU clocks without decaying between 4-frame windows.
+        int activeTargetFps = FrameRate.Patcher.ActiveTargetFps;
+        int budgetFps = activeTargetFps == 0 ? 120 : activeTargetFps;
+        long budgetNanos = (1_000_000_000L + budgetFps / 2) / budgetFps;
+        int hintFps = ResolveAdpfTargetFps(activeTargetFps, _ignoreHeadroomGovernor);
+        long hintTargetNanos = (1_000_000_000L + hintFps / 2) / hintFps;
         long smoothed = UpdateSmoothedWorkNanos(Volatile.Read(ref _smoothedFrameNanos), actualNanos);
         Volatile.Write(ref _smoothedFrameNanos, smoothed);
 
-        long spikeThresholdNanos = Math.Min(SpikeThresholdNanos, targetNanos * 85 / 100);
+        long spikeThresholdNanos = ResolveSpikeThresholdNanos(activeTargetFps, budgetNanos);
         if (++_framesSinceReport < ReportCadenceFrames && _windowMaxNanos < spikeThresholdNanos)
         {
             return;
         }
 
-        bool frameOverBudget = smoothed > (targetNanos * 135L) / 100L;
+        bool frameOverBudget = smoothed > (budgetNanos * 135L) / 100L;
         int prevGov = Volatile.Read(ref _governorState);
-        int nextGov = StepThermalGovernor(prevGov, bridge.GetThermalHeadroom(), bridge.GetThermalPressure(), frameOverBudget);
+        int nextGov = StepThermalGovernor(
+            prevGov,
+            bridge.GetThermalHeadroom(),
+            bridge.GetThermalPressure(),
+            frameOverBudget,
+            _ignoreHeadroomGovernor);
         if (nextGov != prevGov)
         {
             Volatile.Write(ref _governorState, nextGov);
@@ -245,7 +284,7 @@ public static class AdpfPatch
 
         if (_frameTimingEnabled)
         {
-            bridge.ReportFrameWorkDuration(targetNanos, _windowMaxNanos);
+            bridge.ReportFrameWorkDuration(hintTargetNanos, _windowMaxNanos);
         }
         _framesSinceReport = 0;
         _windowMaxNanos = 0;
@@ -307,6 +346,20 @@ public static class AdpfPatch
     internal static (bool IsLoading, AndroidGameStateMode Mode) ResolveGameStateAfterModLoadExit(int remainingLoadingDepth) =>
         (remainingLoadingDepth > 0, AndroidGameStateMode.GameplayInterruptible);
 
+    internal static void NotifyModLoadExit(IAndroidBridge? bridge, int remainingLoadingDepth)
+    {
+        if (bridge is null)
+        {
+            return;
+        }
+
+        // Explicitly clear Content/modLoading before restoring GameplayInterruptible so
+        // AndroidBridge.modLoading never stays latched true across gameplay.
+        bridge.SetGameState(isLoading: false, AndroidGameStateMode.Content);
+        var (isLoading, mode) = ResolveGameStateAfterModLoadExit(remainingLoadingDepth);
+        bridge.SetGameState(isLoading, mode);
+    }
+
     private static void OnModLoaderLoad(LoadOrig orig, CancellationToken token)
     {
         // Cancellation can recursively load just the built-in mod before the outer call returns.
@@ -320,8 +373,7 @@ public static class AdpfPatch
         {
             if (Interlocked.Decrement(ref _modLoadingDepth) == 0)
             {
-                var (isLoading, mode) = ResolveGameStateAfterModLoadExit(Volatile.Read(ref _loadingDepth));
-                _bridge?.SetGameState(isLoading, mode);
+                NotifyModLoadExit(_bridge, Volatile.Read(ref _loadingDepth));
             }
         }
     }
@@ -367,7 +419,7 @@ public static class AdpfPatch
 
     private static void EnterLoading()
     {
-        if (Interlocked.Increment(ref _loadingDepth) == 1)
+        if (Interlocked.Increment(ref _loadingDepth) == 1 && Volatile.Read(ref _modLoadingDepth) == 0)
         {
             _bridge?.SetGameState(isLoading: true, AndroidGameStateMode.GameplayInterruptible);
         }
@@ -382,7 +434,10 @@ public static class AdpfPatch
             {
                 Interlocked.Exchange(ref _loadingDepth, 0);
             }
-            _bridge?.SetGameState(isLoading: false, AndroidGameStateMode.GameplayInterruptible);
+            if (Volatile.Read(ref _modLoadingDepth) == 0)
+            {
+                _bridge?.SetGameState(isLoading: false, AndroidGameStateMode.GameplayInterruptible);
+            }
         }
     }
 

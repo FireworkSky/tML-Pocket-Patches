@@ -20,7 +20,17 @@ namespace MobileLauncher.Patches.FrameRate;
 public static class Patcher
 {
     internal const int UnlimitedNativeTargetFps = 240;
+    internal const int MaxFixedStepUpdatesPerDraw = 5;
     private const double OneSixtiethSeconds = 1.0 / 60.0;
+    private const long DefaultFixedStepTicks = 166667L;
+
+    internal static bool ShouldCapFixedStepCatchUp(
+        int updatesSinceLastPresent,
+        bool isFixedTimeStep = true,
+        FrameSkipMode frameSkipMode = FrameSkipMode.On) =>
+        isFixedTimeStep &&
+        frameSkipMode == FrameSkipMode.On &&
+        updatesSinceLastPresent >= MaxFixedStepUpdatesPerDraw;
 
     internal struct ThirtyFpsSpiralBreaker
     {
@@ -89,16 +99,35 @@ public static class Patcher
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "accumulatedElapsedTime")]
     private static extern ref TimeSpan GameAccumulatedElapsedTime(Game game);
 
-    internal static void ClearFixedStepCatchUpDebt(Game? game)
+    internal static bool ClearFixedStepCatchUpDebt(Game? game, bool preserveSubStepRemainder = false)
     {
-        if (game != null && game.IsFixedTimeStep)
+        if (game == null || !game.IsFixedTimeStep)
         {
-            ref TimeSpan accumulated = ref GameAccumulatedElapsedTime(game);
-            if (accumulated > TimeSpan.Zero)
-            {
-                accumulated = TimeSpan.Zero;
-            }
+            return false;
         }
+
+        ref TimeSpan accumulated = ref GameAccumulatedElapsedTime(game);
+        if (accumulated <= TimeSpan.Zero)
+        {
+            return false;
+        }
+
+        if (!preserveSubStepRemainder)
+        {
+            accumulated = TimeSpan.Zero;
+            return true;
+        }
+
+        long stepTicks = game.TargetElapsedTime.Ticks > 0L
+            ? game.TargetElapsedTime.Ticks
+            : DefaultFixedStepTicks;
+        if (accumulated.Ticks < stepTicks)
+        {
+            return false;
+        }
+
+        accumulated = TimeSpan.FromTicks(accumulated.Ticks % stepTicks);
+        return true;
     }
 
     internal static void AttachBridge(IAndroidBridge? androidBridge, int frameCap = 120)
@@ -131,19 +160,42 @@ public static class Patcher
     {
         if (timingHook == null && foregroundFrameCap == 60 && !Main.dedServ)
         {
-            updatesSinceLastPresent++;
-            if (breakThirtyFpsLockNextUpdate)
+            // Only count fixed-timestep catch-up ticks (FrameSkipMode.On); under Subtle/Off,
+            // spin-wait ticks return via SuppressDraw() before accumulating 1/60s and must never
+            // zero Main.UpdateTimeAccumulator (causes a permanent 0 FPS livelock).
+            bool fixedStepOn = main.IsFixedTimeStep && Main.FrameSkipMode == FrameSkipMode.On;
+            if (fixedStepOn)
             {
+                updatesSinceLastPresent++;
+            }
+            else
+            {
+                updatesSinceLastPresent = 0;
                 breakThirtyFpsLockNextUpdate = false;
-                if (gameTime != null && gameTime.ElapsedGameTime.TotalSeconds > OneSixtiethSeconds)
+            }
+
+            bool capCatchUp = fixedStepOn &&
+                IsForeground &&
+                !Main.gameMenu &&
+                !Main.gamePaused &&
+                !Performance.ModLoadFastPathPatch.IsLoadingOrSplash &&
+                ShouldCapFixedStepCatchUp(updatesSinceLastPresent, main.IsFixedTimeStep, Main.FrameSkipMode);
+            if (fixedStepOn && (breakThirtyFpsLockNextUpdate || capCatchUp))
+            {
+                bool forceFullClear = breakThirtyFpsLockNextUpdate;
+                breakThirtyFpsLockNextUpdate = false;
+                bool clearedDebt = ClearFixedStepCatchUpDebt(main, preserveSubStepRemainder: !forceFullClear);
+                if (forceFullClear || clearedDebt)
                 {
-                    gameTime = new GameTime(gameTime.TotalGameTime, TimeSpan.FromSeconds(OneSixtiethSeconds), false);
+                    if (gameTime != null && gameTime.ElapsedGameTime.TotalSeconds > OneSixtiethSeconds)
+                    {
+                        gameTime = new GameTime(gameTime.TotalGameTime, TimeSpan.FromSeconds(OneSixtiethSeconds), false);
+                    }
+                    if (Main.UpdateTimeAccumulator > 0.0)
+                    {
+                        Main.UpdateTimeAccumulator = 0.0;
+                    }
                 }
-                if (Main.UpdateTimeAccumulator > 0.0)
-                {
-                    Main.UpdateTimeAccumulator = 0.0;
-                }
-                ClearFixedStepCatchUpDebt(main);
             }
         }
         orig(main, ref gameTime);
@@ -181,11 +233,6 @@ public static class Patcher
 
     internal static int ActiveTargetFps => timingHook != null && IsForeground ? foregroundFrameCap : 60;
 
-    private static readonly Action<IAndroidBridge>? RequestFramePacingResetDelegate =
-        typeof(IAndroidBridge).GetMethod("RequestFramePacingReset", Type.EmptyTypes) is MethodInfo method
-            ? (Action<IAndroidBridge>)Delegate.CreateDelegate(typeof(Action<IAndroidBridge>), method)
-            : null;
-
     internal static void PaceStockFrames(IAndroidBridge androidBridge, double frameMs = 0.0, double presentMs = 0.0)
     {
         int updates = updatesSinceLastPresent;
@@ -197,7 +244,7 @@ public static class Patcher
             if (spiralBreaker.ObservePresent(updates, frameMs, presentMs))
             {
                 breakThirtyFpsLockNextUpdate = true;
-                RequestFramePacingResetDelegate?.Invoke(androidBridge);
+                androidBridge.RequestFramePacingReset();
             }
         }
         else
@@ -216,8 +263,48 @@ public static class Patcher
     internal static int ResolveNativeTargetFps(int requestedFps) =>
         requestedFps == 0 ? UnlimitedNativeTargetFps : requestedFps;
 
+    internal static bool IsSwappyEnabledForDriver(
+        string? swappyEnv,
+        string? swappyVkEnv,
+        string? forceDriverEnv)
+    {
+        if (string.Equals(swappyEnv, "0", StringComparison.Ordinal) ||
+            string.Equals(swappyEnv, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (string.Equals(forceDriverEnv, "D3D11", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (string.Equals(forceDriverEnv, "Vulkan", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(forceDriverEnv, "SDLGPU", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.Equals(swappyVkEnv, "0", StringComparison.Ordinal) &&
+                   !string.Equals(swappyVkEnv, "false", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return true;
+    }
+
+    private static bool IsSwappyEnabledByEnv() =>
+        IsSwappyEnabledForDriver(
+            Environment.GetEnvironmentVariable("TML_PERF_SWAPPY"),
+            Environment.GetEnvironmentVariable("TML_PERF_SWAPPY_VK"),
+            Environment.GetEnvironmentVariable("FNA3D_FORCE_DRIVER"));
+
+    internal static bool ShouldUseVsyncForPresentation(
+        int frameCap,
+        bool isFramePacingActive,
+        bool swappyEnabledByEnv) =>
+        frameCap != 0 && (isFramePacingActive || swappyEnabledByEnv);
+
     private static bool IsNativeFramePacingActive() => bridge?.IsFramePacingActive == true;
     private static bool UseNativePacing => foregroundFrameCap != 0 && IsNativeFramePacingActive();
+    private static bool WantPresentationVsync =>
+        ShouldUseVsyncForPresentation(foregroundFrameCap, IsNativeFramePacingActive(), IsSwappyEnabledByEnv());
 
     private static void SyncNativeTargetFps(int fps)
     {
@@ -245,7 +332,7 @@ public static class Patcher
             Main.QueueMainThreadAction(() =>
             {
                 if (timingHook == null || Main.graphics == null) return;
-                bool wantVsync = UseNativePacing;
+                bool wantVsync = WantPresentationVsync;
                 if (Main.graphics.SynchronizeWithVerticalRetrace == wantVsync) return;
                 Main.graphics.SynchronizeWithVerticalRetrace = wantVsync;
                 Main.graphics.ApplyChanges();
@@ -314,14 +401,14 @@ public static class Patcher
         orig(manager, sender, args);
         if (timingHook != null && !Main.dedServ)
             args.GraphicsDeviceInformation.PresentationParameters.PresentationInterval =
-                UseNativePacing ? PresentInterval.One : PresentInterval.Immediate;
+                WantPresentationVsync ? PresentInterval.One : PresentInterval.Immediate;
     }
 
     private static void Reset(ResetOrig orig, GraphicsDevice device, PresentationParameters parameters, GraphicsAdapter adapter)
     {
         if (timingHook != null && !Main.dedServ)
             parameters.PresentationInterval =
-                UseNativePacing ? PresentInterval.One : PresentInterval.Immediate;
+                WantPresentationVsync ? PresentInterval.One : PresentInterval.Immediate;
         orig(device, parameters, adapter);
     }
 

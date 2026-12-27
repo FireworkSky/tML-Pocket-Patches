@@ -96,12 +96,15 @@ internal static partial class CalamityPerfPatch
     private static readonly Dictionary<Type, Action<object>?> QueueClearCache = new();
     private static Action<Action<Matrix>, int, BlendState?>? _addPixelatedDrawer;
     private static readonly HashSet<object> DeadParticlesSet = new(ReferenceEqualityComparer.Instance);
-    private static readonly HashSet<object> KillParticlesSet = new(ReferenceEqualityComparer.Instance);
     private static readonly List<object> DeadCollectionCleanupScratch = new(16);
     private static readonly List<(BlendState Blend, IList List)> DrawBlendScratch = new(4);
     private static bool _drawBlendScratchInUse;
     private static readonly List<(Effect Effect, BlendState Blend, IList List)> DrawShaderScratch = new(8);
     private static bool _drawShaderScratchInUse;
+    private static readonly Dictionary<Type, Action<IDictionary, List<(BlendState Blend, IList List)>>?> TypedBlendSnapshotters = new();
+    private static readonly Dictionary<Type, Action<IDictionary, List<(Effect Effect, BlendState Blend, IList List)>>?> TypedShaderSnapshotters = new();
+    private static readonly Dictionary<Type, Action<IDictionary, HashSet<object>>?> TypedBlendCompactors = new();
+    private static readonly Dictionary<Type, Action<IDictionary, HashSet<object>>?> TypedShaderCompactors = new();
 
     // ---- MetaballManager state ----
     private static IList? _metaballsList;
@@ -229,12 +232,15 @@ internal static partial class CalamityPerfPatch
         QueueClearCache.Clear();
         _addPixelatedDrawer = null;
         DeadParticlesSet.Clear();
-        KillParticlesSet.Clear();
         DeadCollectionCleanupScratch.Clear();
         DrawBlendScratch.Clear();
         _drawBlendScratchInUse = false;
         DrawShaderScratch.Clear();
         _drawShaderScratchInUse = false;
+        TypedBlendSnapshotters.Clear();
+        TypedShaderSnapshotters.Clear();
+        TypedBlendCompactors.Clear();
+        TypedShaderCompactors.Clear();
 
         _metaballsList = null;
         _getMetaballAnythingToDraw = null;

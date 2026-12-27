@@ -96,14 +96,25 @@ internal static class GpuBandwidthFastPathPatch
     private static extern ref int DeviceRenderTargetCountRef(GraphicsDevice dev);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "renderTargetBindings")]
     private static extern ref RenderTargetBinding[] DeviceRenderTargetBindingsRef(GraphicsDevice dev);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "parentEffect")]
+    private static extern ref Effect EffectPassParentEffectRef(EffectPass pass);
 
+    private static readonly Type? SpriteEffectType =
+        typeof(Effect).Assembly.GetType("Microsoft.Xna.Framework.Graphics.SpriteEffect");
+    private static bool _hasEffectPassParentEffect;
     private static GraphicsDevice? _lastRasterDevice;
     internal static EffectPass? LastAppliedPass { get; private set; }
+
+    internal static bool ShouldInvalidateRasterCacheForEffect(Effect? effect) =>
+        effect is null || SpriteEffectType is null || effect.GetType() != SpriteEffectType;
 
     internal static void RecordEffectPass(EffectPass pass)
     {
         LastAppliedPass = pass;
-        _lastRasterDevice = null;
+        if (pass is null || !_hasEffectPassParentEffect || ShouldInvalidateRasterCacheForEffect(EffectPassParentEffectRef(pass)))
+        {
+            _lastRasterDevice = null;
+        }
     }
     private static RasterizerState? _lastRasterState;
     private static CullMode _lastCullMode;
@@ -528,7 +539,10 @@ internal static class GpuBandwidthFastPathPatch
             if (applyState is not null && fieldsOk)
             {
                 // FNA consumes native effect state changes inside EffectPass.Apply.
-                // Never carry the previous rasterizer shortcut across that boundary.
+                // Never carry the previous rasterizer shortcut across custom effects; exact
+                // built-in SpriteEffect has zero rasterizer state blocks.
+                _hasEffectPassParentEffect =
+                    typeof(EffectPass).GetField("parentEffect", AnyFlags)?.FieldType == typeof(Effect);
                 MethodInfo applyPass = typeof(EffectPass).GetMethod(nameof(EffectPass.Apply), Type.EmptyTypes)!;
                 created.Add(new ILHook(applyPass, il =>
                 {
@@ -657,14 +671,15 @@ internal static class GpuBandwidthFastPathPatch
             ReferenceEquals(DeviceCurrentDepthRef(dev), DeviceNextDepthRef(dev)))
         {
             RasterizerState? rs = dev.RasterizerState;
-            bool rtBound = DeviceRenderTargetCountRef(dev) > 0;
+            int rtCount = DeviceRenderTargetCountRef(dev);
+            bool rtBound = rtCount > 0;
             if (ReferenceEquals(dev, _lastRasterDevice) &&
                 rs is not null &&
                 ReferenceEquals(rs, _lastRasterState) &&
                 rtBound == _lastRtBound &&
                 _lastViewportHeight == dev.Viewport.Height &&
                 _lastScissorRectangle == dev.ScissorRectangle &&
-                ReferenceEquals(_lastRenderTarget, rtBound && DeviceRenderTargetCountRef(dev) > 0
+                ReferenceEquals(_lastRenderTarget, (rtBound && DeviceRenderTargetBindingsRef(dev).Length > 0)
                     ? DeviceRenderTargetBindingsRef(dev)[0].RenderTarget : null) &&
                 rs.CullMode == _lastCullMode &&
                 rs.FillMode == _lastFillMode &&
@@ -683,7 +698,10 @@ internal static class GpuBandwidthFastPathPatch
                     uint vDirty = Unsafe.As<bool, uint>(ref modV[0]);
                     if ((sDirty | vDirty) == 0UL)
                     {
-                        NotifyEntityReplayDirectDraw?.Invoke();
+                        if (PerfFixes.EntityReplayPatch.IsRecordingActive)
+                        {
+                            NotifyEntityReplayDirectDraw?.Invoke();
+                        }
                         return true;
                     }
                 }
@@ -1016,6 +1034,7 @@ internal static class GpuBandwidthFastPathPatch
         _checkNoxusBossEndCapture = false;
         _hasPendingMapBounds = false;
         _mapThrottleCounter = 0;
+        _hasEffectPassParentEffect = false;
         _lastRasterDevice = null;
         _lastRasterState = null;
     }

@@ -35,6 +35,7 @@ public static class ParticleBudgetPatch
     internal const float LowEndGoreDeactivateMargin = 400f;
     internal const int ThermalWarmDustBudget = 4500;
     internal const int ThermalThrottlingDustBudget = 3000;
+    internal const uint DustFullProbeInterval = 32u;
 
     private delegate void DoUpdateInWorldOrig(Main main, Stopwatch sw);
     private delegate void DoUpdateInWorldHook(DoUpdateInWorldOrig orig, Main main, Stopwatch sw);
@@ -59,6 +60,11 @@ public static class ParticleBudgetPatch
     private static AndroidThermalPressure _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
     private static int _lastObservedActiveDust = -1;
     private static int _dustSpawnedSinceCull;
+    private static int _activeDustHighWater = Main.maxDust;
+    private static int _savedVanillaMaxDustToDraw;
+    private static bool _hasSavedVanillaMaxDustToDraw;
+    private static int _lastAppliedMaxDustToDraw;
+    private static uint _dustProbeCounter;
     private static bool _viewportCacheInitialized;
     private static bool _cachedViewportValid;
     private static bool _cachedHasCamera;
@@ -98,6 +104,10 @@ public static class ParticleBudgetPatch
         _lowEndMargins = config.LowEndCullMargins;
         _getThermalPressure = getThermalPressure;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+        _activeDustHighWater = Main.maxDust;
+        _dustProbeCounter = 0u;
+        _hasSavedVanillaMaxDustToDraw = false;
+        _lastAppliedMaxDustToDraw = 0;
 
         try
         {
@@ -177,6 +187,16 @@ public static class ParticleBudgetPatch
                 {
                     created.Add(drawGoreBehindResult.Hook);
                 }
+            }
+
+            GuardedHookResult emptyUiBatches = IlConflictGuard.TryInstallILHook(
+                "ParticleBudget.DoDrawEmptyUiBatches",
+                PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime)),
+                TryPatchDoDrawEmptyParticleAndTextBatches,
+                skipIfExternalILHook: true);
+            if (emptyUiBatches.Hook is not null)
+            {
+                created.Add(emptyUiBatches.Hook);
             }
 
             created.Insert(0, new StateResetDisposable());
@@ -390,6 +410,36 @@ public static class ParticleBudgetPatch
             y <= top + height + margin;
     }
 
+    internal static int ComputeSafeMaxDustToDraw(int effectiveBudget, int activeHighWater, int vanillaMaxDustToDraw)
+    {
+        int upper = Math.Clamp(vanillaMaxDustToDraw > 0 ? vanillaMaxDustToDraw : Main.maxDust, PerfConfig.MinDustBudget, Main.maxDust);
+        if (effectiveBudget <= 0 || effectiveBudget >= upper)
+        {
+            return upper;
+        }
+
+        int floor = Math.Max(effectiveBudget, activeHighWater);
+        return Math.Clamp(floor, PerfConfig.MinDustBudget, upper);
+    }
+
+    private static void ApplySafeMaxDustToDraw()
+    {
+        if (!_hasSavedVanillaMaxDustToDraw)
+        {
+            _savedVanillaMaxDustToDraw = Main.maxDustToDraw > 0 ? Main.maxDustToDraw : Main.maxDust;
+            _hasSavedVanillaMaxDustToDraw = true;
+        }
+        else if (_lastAppliedMaxDustToDraw > 0 && Main.maxDustToDraw != _lastAppliedMaxDustToDraw)
+        {
+            // Respect external changes to Main.maxDustToDraw as the new ceiling.
+            _savedVanillaMaxDustToDraw = Main.maxDustToDraw;
+        }
+
+        int desired = ComputeSafeMaxDustToDraw(_effectiveDustBudget, _activeDustHighWater, _savedVanillaMaxDustToDraw);
+        Main.maxDustToDraw = desired;
+        _lastAppliedMaxDustToDraw = desired;
+    }
+
     private static void OnDoUpdateInWorld(DoUpdateInWorldOrig orig, Main main, Stopwatch sw)
     {
         if (!Main.dedServ)
@@ -398,6 +448,28 @@ public static class ParticleBudgetPatch
             int effective = ComputeEffectiveDustBudget(_configuredDustBudget, _thermalStepDownMode, pressure);
             _effectiveDustBudget = effective;
             _budgetCountedThisTick = false;
+
+            if (!_dustCullEnabled && Main.dust is not null &&
+                (_dustProbeCounter++ & (DustFullProbeInterval - 1u)) == 0u)
+            {
+                int limit = Math.Min(Main.dust.Length, Main.maxDust);
+                int highest = -1;
+                int activeCount = 0;
+                for (int i = 0; i < limit; i++)
+                {
+                    if (Main.dust[i]?.active == true)
+                    {
+                        activeCount++;
+                        highest = i;
+                    }
+                }
+                _activeDustHighWater = highest + 1;
+                _lastObservedActiveDust = activeCount;
+                _dustSpawnedSinceCull = 0;
+                _budgetCountedThisTick = true;
+            }
+
+            ApplySafeMaxDustToDraw();
 
             if (!string.Equals(_thermalStepDownMode, PerfConfig.ThermalModeOff, StringComparison.Ordinal) &&
                 pressure != _lastLoggedThermalPressure)
@@ -455,31 +527,70 @@ public static class ParticleBudgetPatch
 
         // Count only on reaching the estimated limit, at most once per world tick.
         // Successful spawns update the upper bound in O(1), including during bursts.
-        if (_effectiveDustBudget is > 0 and < Main.maxDust && Main.dust is not null &&
-            IsDustBudgetFull(Main.dust, _effectiveDustBudget, ref _lastObservedActiveDust,
-                ref _dustSpawnedSinceCull, ref _budgetCountedThisTick))
+        if (_effectiveDustBudget is > 0 and < Main.maxDust && Main.dust is not null)
         {
-            return Main.maxDust;
+            int scanLimit = Math.Clamp(Math.Max(_activeDustHighWater, _effectiveDustBudget), _effectiveDustBudget, Main.maxDust);
+            if (IsDustBudgetFull(Main.dust, _effectiveDustBudget, scanLimit,
+                ref _lastObservedActiveDust, ref _dustSpawnedSinceCull, ref _budgetCountedThisTick, out int highestActive))
+            {
+                if (highestActive >= 0)
+                {
+                    _activeDustHighWater = Math.Max(_activeDustHighWater, highestActive + 1);
+                }
+                return Main.maxDust;
+            }
+            if (highestActive >= 0)
+            {
+                int observedHighWater = highestActive + 1;
+                if (scanLimit >= _activeDustHighWater || observedHighWater > _activeDustHighWater)
+                {
+                    _activeDustHighWater = observedHighWater;
+                }
+            }
         }
 
         int index = orig(position, width, height, type, speedX, speedY, alpha, newColor, scale);
         if (index < Main.maxDust)
         {
             _dustSpawnedSinceCull++;
+            int nextHighWater = index + 1;
+            if (nextHighWater > _activeDustHighWater)
+            {
+                _activeDustHighWater = nextHighWater;
+                if (_effectiveDustBudget is > 0 and < Main.maxDust && nextHighWater > Main.maxDustToDraw)
+                {
+                    ApplySafeMaxDustToDraw();
+                }
+            }
         }
 
         return index;
     }
 
-    internal static bool IsDustBudgetFull(Dust[] dusts, int budget, ref int observed, ref int spawned, ref bool counted)
+    internal static bool IsDustBudgetFull(Dust[] dusts, int budget, ref int observed, ref int spawned, ref bool counted) =>
+        IsDustBudgetFull(dusts, budget, Main.maxDust, ref observed, ref spawned, ref counted, out _);
+
+    internal static bool IsDustBudgetFull(
+        Dust[] dusts,
+        int budget,
+        int scanLimit,
+        ref int observed,
+        ref int spawned,
+        ref bool counted,
+        out int highestActive)
     {
+        highestActive = -1;
         if (!counted && (observed < 0 || observed + spawned >= budget))
         {
             observed = 0;
-            int limit = Math.Min(dusts.Length, Main.maxDust);
+            int limit = Math.Min(Math.Min(dusts.Length, Main.maxDust), Math.Max(0, scanLimit));
             for (int i = 0; i < limit; i++)
             {
-                if (dusts[i]?.active == true) observed++;
+                if (dusts[i]?.active == true)
+                {
+                    observed++;
+                    highestActive = i;
+                }
             }
             counted = true;
             spawned = 0;
@@ -494,15 +605,20 @@ public static class ParticleBudgetPatch
             !Main.dedServ &&
             Main.dust is not null)
         {
-            int limit = Math.Min(Main.maxDustToDraw, Main.dust.Length);
+            int maxSlots = Math.Min(Main.dust.Length, Main.maxDust);
+            bool fullProbe = (_dustProbeCounter++ & (DustFullProbeInterval - 1u)) == 0u;
+            int scanLimit = fullProbe
+                ? maxSlots
+                : Math.Min(Math.Max(Main.maxDustToDraw, _activeDustHighWater), maxSlots);
             int estimatedActive = _lastObservedActiveDust < 0
-                ? limit
+                ? scanLimit
                 : _lastObservedActiveDust + _dustSpawnedSinceCull;
-            if (ShouldRunPreUpdateDustCull(estimatedActive, limit, Main.GameUpdateCount) &&
+            if ((fullProbe || ShouldRunPreUpdateDustCull(estimatedActive, scanLimit, Main.GameUpdateCount)) &&
                 TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
             {
                 int remainingActive = 0;
-                for (int i = 0; i < limit; i++)
+                int highestActive = -1;
+                for (int i = 0; i < scanLimit; i++)
                 {
                     Dust? d = Main.dust[i];
                     if (d is null || !d.active)
@@ -518,12 +634,18 @@ public static class ParticleBudgetPatch
                     else
                     {
                         remainingActive++;
+                        highestActive = i;
                     }
                 }
 
+                _activeDustHighWater = highestActive + 1;
                 _budgetCountedThisTick = true;
                 _lastObservedActiveDust = remainingActive;
                 _dustSpawnedSinceCull = 0;
+                if (_effectiveDustBudget is > 0 and < Main.maxDust)
+                {
+                    ApplySafeMaxDustToDraw();
+                }
             }
         }
 
@@ -672,6 +794,338 @@ public static class ParticleBudgetPatch
         particle.GetType().Assembly == typeof(ABasicParticle).Assembly &&
         Math.Abs(particle.Scale.X) <= 1f && Math.Abs(particle.Scale.Y) <= 1f;
 
+    internal static bool TryPatchDoDrawEmptyParticleAndTextBatches(ILContext il) =>
+        CountDoDrawEmptyParticleAndTextBatchPatches(il) > 0;
+
+    private static bool HasExternalMethodHooks(System.Reflection.MethodBase? method)
+    {
+        if (method is null)
+        {
+            return false;
+        }
+        IlInspectionResult info = IlConflictGuard.Inspect(method);
+        return info.HasExternalILHooks || info.HasExternalDetours;
+    }
+
+    internal static int CountDoDrawEmptyParticleAndTextBatchPatches(ILContext il)
+    {
+        int patched = 0;
+        const System.Reflection.BindingFlags anyFlags =
+            System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.Static |
+            System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.NonPublic;
+
+        System.Reflection.MethodInfo? particleDraw = typeof(ParticleRenderer).GetMethod(
+            "Draw", anyFlags, null, new[] { typeof(SpriteBatch) }, null);
+        if (!HasExternalMethodHooks(particleDraw))
+        {
+            patched += TryGuardParticleSystemBatch(il, "ParticleSystem_World_BehindPlayers");
+            patched += TryGuardParticleSystemBatch(il, "ParticleSystem_World_OverPlayers");
+        }
+
+        System.Reflection.MethodInfo? drawChatBubbles = typeof(Main).GetMethod(
+            "DrawPlayerChatBubbles", anyFlags, null, Type.EmptyTypes, null);
+        if (!HasExternalMethodHooks(drawChatBubbles))
+        {
+            patched += TryGuardChatBubblesBatch(il);
+        }
+
+        System.Reflection.MethodInfo? drawItemPopups = typeof(Main).GetMethod(
+            "DrawItemTextPopups", anyFlags, null, new[] { typeof(float) }, null);
+        if (!HasExternalMethodHooks(drawItemPopups))
+        {
+            patched += TryGuardCombatAndPopupTextBatch(il);
+        }
+
+        return patched;
+    }
+
+    private static int FindSpriteBatchStatementStart(Mono.Collections.Generic.Collection<Instruction> instrs, int beginIdx)
+    {
+        for (int k = beginIdx - 1; k >= Math.Max(0, beginIdx - 24); k--)
+        {
+            if (instrs[k].OpCode == OpCodes.Ldsfld &&
+                instrs[k].Operand is FieldReference sbStatic &&
+                sbStatic.Name == "spriteBatch" &&
+                sbStatic.DeclaringType.FullName == "Terraria.Main")
+            {
+                return k;
+            }
+
+            if (instrs[k].OpCode == OpCodes.Ldarg_0 &&
+                k + 1 < instrs.Count &&
+                instrs[k + 1].Operand is FieldReference sbRef &&
+                sbRef.Name == "spriteBatch")
+            {
+                return k;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int TryGuardParticleSystemBatch(ILContext il, string fieldName)
+    {
+        var instrs = il.Instrs;
+        for (int i = 0; i < instrs.Count; i++)
+        {
+            if (instrs[i].Operand is not FieldReference fr ||
+                fr.Name != fieldName ||
+                fr.DeclaringType.FullName != "Terraria.Main")
+            {
+                continue;
+            }
+
+            int beginIdx = -1;
+            for (int k = i - 1; k >= Math.Max(0, i - 18); k--)
+            {
+                if (instrs[k].OpCode == OpCodes.Callvirt &&
+                    instrs[k].Operand is MethodReference mr &&
+                    mr.Name == "Begin" &&
+                    mr.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                {
+                    beginIdx = k;
+                    break;
+                }
+            }
+
+            int endIdx = -1;
+            for (int k = i + 1; k < Math.Min(instrs.Count, i + 24); k++)
+            {
+                if (instrs[k].OpCode == OpCodes.Callvirt &&
+                    instrs[k].Operand is MethodReference mr &&
+                    mr.Name == "End" &&
+                    mr.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                {
+                    endIdx = k;
+                    break;
+                }
+            }
+
+            if (beginIdx < 0 || endIdx < 0 || endIdx + 1 >= instrs.Count)
+            {
+                continue;
+            }
+
+            int stmtStart = FindSpriteBatchStatementStart(instrs, beginIdx);
+            if (stmtStart < 0)
+            {
+                continue;
+            }
+
+            Instruction afterEnd = instrs[endIdx + 1];
+            var c = new ILCursor(il) { Index = stmtStart };
+            c.MoveAfterLabels();
+            c.Emit(OpCodes.Ldsfld, fr);
+            c.Emit(OpCodes.Call, il.Import(typeof(ParticleBudgetPatch).GetMethod(
+                nameof(HasParticlesToDraw), System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!));
+            c.Emit(OpCodes.Brfalse, afterEnd);
+            return 1;
+        }
+
+        return 0;
+    }
+
+    private static int TryGuardChatBubblesBatch(ILContext il)
+    {
+        var instrs = il.Instrs;
+        for (int i = 0; i < instrs.Count; i++)
+        {
+            if (instrs[i].Operand is not MethodReference mr ||
+                mr.Name != "DrawPlayerChatBubbles" ||
+                mr.DeclaringType.FullName != "Terraria.Main")
+            {
+                continue;
+            }
+
+            int beginIdx = -1;
+            for (int k = i - 1; k >= Math.Max(0, i - 24); k--)
+            {
+                if (instrs[k].OpCode == OpCodes.Callvirt &&
+                    instrs[k].Operand is MethodReference b &&
+                    b.Name == "Begin" &&
+                    b.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                {
+                    beginIdx = k;
+                    break;
+                }
+            }
+
+            int endIdx = -1;
+            for (int k = i + 1; k < Math.Min(instrs.Count, i + 10); k++)
+            {
+                if (instrs[k].OpCode == OpCodes.Callvirt &&
+                    instrs[k].Operand is MethodReference e &&
+                    e.Name == "End" &&
+                    e.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                {
+                    endIdx = k;
+                    break;
+                }
+            }
+
+            if (beginIdx < 0 || endIdx < 0 || endIdx + 1 >= instrs.Count)
+            {
+                continue;
+            }
+
+            int stmtStart = FindSpriteBatchStatementStart(instrs, beginIdx);
+            if (stmtStart < 0)
+            {
+                continue;
+            }
+
+            Instruction afterEnd = instrs[endIdx + 1];
+            var c = new ILCursor(il) { Index = stmtStart };
+            c.MoveAfterLabels();
+            c.Emit(OpCodes.Call, il.Import(typeof(ParticleBudgetPatch).GetMethod(
+                nameof(HasAnyChatBubble), System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!));
+            c.Emit(OpCodes.Brfalse, afterEnd);
+            return 1;
+        }
+
+        return 0;
+    }
+
+    private static int TryGuardCombatAndPopupTextBatch(ILContext il)
+    {
+        var instrs = il.Instrs;
+        for (int i = 0; i < instrs.Count; i++)
+        {
+            if (instrs[i].Operand is not MethodReference mr ||
+                mr.Name != "DrawItemTextPopups" ||
+                mr.DeclaringType.FullName != "Terraria.Main")
+            {
+                continue;
+            }
+
+            int setZoomIdx = -1;
+            for (int k = i + 1; k < Math.Min(instrs.Count, i + 8); k++)
+            {
+                if (instrs[k].Operand is MethodReference z && z.Name == "SetZoom_UI")
+                {
+                    setZoomIdx = k;
+                    break;
+                }
+            }
+
+            int endIdx = -1;
+            if (setZoomIdx >= 0)
+            {
+                for (int k = setZoomIdx + 1; k < Math.Min(instrs.Count, setZoomIdx + 8); k++)
+                {
+                    if (instrs[k].OpCode == OpCodes.Callvirt &&
+                        instrs[k].Operand is MethodReference e &&
+                        e.Name == "End" &&
+                        e.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                    {
+                        endIdx = k;
+                        break;
+                    }
+                }
+            }
+
+            int beginIdx = -1;
+            for (int k = i - 1; k >= Math.Max(0, i - 400); k--)
+            {
+                if (instrs[k].OpCode == OpCodes.Callvirt &&
+                    instrs[k].Operand is MethodReference b &&
+                    b.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                {
+                    if (b.Name == "End")
+                    {
+                        break;
+                    }
+                    if (b.Name == "Begin")
+                    {
+                        beginIdx = k;
+                        break;
+                    }
+                }
+            }
+
+            if (beginIdx < 0 || setZoomIdx < 0 || endIdx < 0 || endIdx + 1 >= instrs.Count)
+            {
+                continue;
+            }
+
+            int stmtStart = FindSpriteBatchStatementStart(instrs, beginIdx);
+            if (stmtStart < 0)
+            {
+                continue;
+            }
+
+            Instruction afterEnd = instrs[endIdx + 1];
+            var setZoomRef = (MethodReference)instrs[setZoomIdx].Operand;
+            var c = new ILCursor(il) { Index = stmtStart };
+            c.MoveAfterLabels();
+            c.Emit(OpCodes.Call, il.Import(typeof(ParticleBudgetPatch).GetMethod(
+                nameof(HasAnyCombatOrPopupText), System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!));
+            ILLabel runBatch = c.DefineLabel();
+            c.Emit(OpCodes.Brtrue, runBatch);
+            c.Emit(OpCodes.Call, setZoomRef);
+            c.Emit(OpCodes.Br, afterEnd);
+            c.MarkLabel(runBatch);
+            return 1;
+        }
+
+        return 0;
+    }
+
+    private static bool HasParticlesToDraw(ParticleRenderer? renderer) =>
+        renderer?.Particles is { Count: > 0 };
+
+    private static bool HasAnyChatBubble()
+    {
+        Player[]? players = Main.player;
+        if (players is null)
+        {
+            return false;
+        }
+
+        int limit = Math.Min(255, players.Length);
+        for (int i = 0; i < limit; i++)
+        {
+            Player? p = players[i];
+            if (p is not null && p.active && !p.dead && p.chatOverhead.timeLeft > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasAnyCombatOrPopupText()
+    {
+        CombatText[]? combat = Main.combatText;
+        if (combat is not null)
+        {
+            for (int i = 0; i < combat.Length; i++)
+            {
+                if (combat[i]?.active == true)
+                {
+                    return true;
+                }
+            }
+        }
+
+        PopupText[]? popups = Main.popupText;
+        if (popups is not null)
+        {
+            for (int i = 0; i < popups.Length; i++)
+            {
+                if (popups[i]?.active == true)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     private static bool ShouldDrawGore(int index)
     {
         Gore[]? gores = Main.gore;
@@ -697,6 +1151,10 @@ public static class ParticleBudgetPatch
 
     private static void ResetState()
     {
+        if (_hasSavedVanillaMaxDustToDraw && Main.maxDustToDraw == _lastAppliedMaxDustToDraw)
+        {
+            Main.maxDustToDraw = _savedVanillaMaxDustToDraw;
+        }
         _configuredDustBudget = 0;
         _effectiveDustBudget = 0;
         _dustCullEnabled = false;
@@ -707,6 +1165,11 @@ public static class ParticleBudgetPatch
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
         _lastObservedActiveDust = -1;
         _dustSpawnedSinceCull = 0;
+        _activeDustHighWater = Main.maxDust;
+        _savedVanillaMaxDustToDraw = 0;
+        _hasSavedVanillaMaxDustToDraw = false;
+        _lastAppliedMaxDustToDraw = 0;
+        _dustProbeCounter = 0u;
         _viewportCacheInitialized = false;
         _cachedViewportValid = false;
     }

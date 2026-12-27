@@ -71,6 +71,9 @@ internal static class Program
         TestZoomOutRenderTargetAndDrawGuards();
         TestDoDrawBackBufferRestoreBeforeClear();
         TestRenderTargetViewportDirtyAndUnbindSkips();
+        TestNativeRenderKernelsOptInAndGcTransition();
+        TestWorldAndRenderTargetOptimizations();
+        TestBetaV4PortedOptimizationsAndV1();
         TestCalamityParticleSnapshotConcurrentClear();
         TestParticleAndDrawGuards();
         TestPatchCallSites();
@@ -569,18 +572,55 @@ internal static class Program
         Assert(ShaderWarmupPatch.ComputeMinWarmVulkanCacheBytes(5) == 64L * 1024L, "Small pack floor must be 64 KiB.");
         Assert(ShaderWarmupPatch.ComputeMinWarmVulkanCacheBytes(40) == 256L * 1024L, "Large pack ceiling must match SDL3 256 KiB.");
 
+        // Known IEEE 802.3 / SDL_crc32 reference vectors (prevents self-referential CRC mismatches).
+        Assert(ShaderWarmupPatch.ComputeVulkanCacheCrc32(ReadOnlySpan<byte>.Empty) == 0u,
+            "Empty payload CRC32 must be 0.");
+        Assert(ShaderWarmupPatch.ComputeVulkanCacheCrc32(System.Text.Encoding.ASCII.GetBytes("123456789")) == 0xCBF43926u,
+            "ComputeVulkanCacheCrc32 must match SDL_crc32 / IEEE 802.3 CRC-32 (0xCBF43926).");
+
         string tmpPath = Path.Combine(Path.GetTempPath(), $"vk_cache_test_{Guid.NewGuid():N}.bin");
         try
         {
-            byte[] valid = new byte[32 * 1024];
+            const int payloadLen = 32 * 1024;
+            byte[] valid = new byte[ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes + payloadLen];
+            for (int i = 0; i < payloadLen; i++)
+            {
+                valid[ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes + i] = (byte)(i * 31 + 7);
+            }
+            uint crc = ShaderWarmupPatch.ComputeVulkanCacheCrc32(
+                valid.AsSpan(ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes, payloadLen));
             BitConverter.TryWriteBytes(valid.AsSpan(0, 4), ShaderWarmupPatch.ExpectedVulkanCacheMagic);
             BitConverter.TryWriteBytes(valid.AsSpan(4, 4), 2u);
+            BitConverter.TryWriteBytes(valid.AsSpan(40, 4), (uint)payloadLen);
+            BitConverter.TryWriteBytes(valid.AsSpan(44, 4), crc);
             File.WriteAllBytes(tmpPath, valid);
             Assert(ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
-                "Valid 32 KiB VKPC v2 cache must pass vanilla threshold.");
+                "Valid 32 KiB VKPC v2 cache with CRC32 must pass vanilla threshold.");
+            Assert(ShaderWarmupPatch.HasWarmVulkanPipelineCache(tmpPath, null, null, 16 * 1024),
+                "Active native-loaded path must satisfy HasWarmVulkanPipelineCache.");
+            Assert(!ShaderWarmupPatch.HasWarmVulkanPipelineCache(tmpPath, null, null, 64 * 1024),
+                "Active native-loaded path below threshold must still trigger re-warm.");
+            Assert(!ShaderWarmupPatch.HasWarmVulkanPipelineCache("", tmpPath, Path.GetDirectoryName(tmpPath), 16 * 1024),
+                "Empty TML_VULKAN_PIPELINE_CACHE_LOADED_PATH (driver rejected/cold) must force re-warm.");
             Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 64 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
                 "32 KiB cache below 64 KiB threshold must fail.");
 
+            BitConverter.TryWriteBytes(valid.AsSpan(40, 4), (uint)(payloadLen - 4));
+            File.WriteAllBytes(tmpPath, valid);
+            Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
+                "VKPC v2 cache with forged declared length must fail.");
+            Assert(!ShaderWarmupPatch.HasWarmVulkanPipelineCache(tmpPath, null, null, 16 * 1024),
+                "Native-loaded header check must still reject forged declared length.");
+
+            BitConverter.TryWriteBytes(valid.AsSpan(40, 4), (uint)payloadLen);
+            valid[ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes] ^= 0xFF;
+            File.WriteAllBytes(tmpPath, valid);
+            Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
+                "VKPC v2 cache with corrupted payload CRC must fail.");
+            Assert(ShaderWarmupPatch.HasWarmVulkanPipelineCache(tmpPath, null, null, 16 * 1024),
+                "Driver-verified nativeLoadedPath must skip redundant C# payload CRC allocation.");
+
+            valid[ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes] ^= 0xFF;
             BitConverter.TryWriteBytes(valid.AsSpan(4, 4), 1u);
             File.WriteAllBytes(tmpPath, valid);
             Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
@@ -2044,6 +2084,346 @@ internal static class Program
             "WarmTechnique must restore Effect.CurrentTechnique in a finally block across budget yields.");
     }
 
+    private static void TestNativeRenderKernelsOptInAndGcTransition()
+    {
+        Assert(!NativeRenderKernels.IsAvailable &&
+            !NativeRenderKernels.IsV2Available &&
+            !NativeRenderKernels.IsV3Available &&
+            !NativeRenderKernels.IsV4Available &&
+            !NativeRenderKernels.IsTileDataAvailable,
+            "NativeRenderKernels must stay disabled by default unless TML_ENABLE_RUST_RENDER_KERNELS=1.");
+
+        int hotKernelCount = 0;
+        foreach (MethodInfo m in typeof(NativeRenderKernels).GetMethods(BindingFlags.Static | BindingFlags.NonPublic))
+        {
+            if (m.Name != "NativeVersion" && m.IsDefined(typeof(DllImportAttribute), inherit: false))
+            {
+                hotKernelCount++;
+                Assert(m.IsDefined(typeof(SuppressGCTransitionAttribute), inherit: false),
+                    $"NativeRenderKernels.{m.Name} must carry [SuppressGCTransition].");
+            }
+        }
+
+        Assert(hotKernelCount == 20, $"Expected 20 hot NativeRenderKernels P/Invokes, found {hotKernelCount}.");
+    }
+
+    private static void TestWorldAndRenderTargetOptimizations()
+    {
+        // ParticleBudgetPatch safe Main.maxDustToDraw bound & high-water scan.
+        Assert(ParticleBudgetPatch.ComputeSafeMaxDustToDraw(1500, 120, 6000) == 1500 &&
+            ParticleBudgetPatch.ComputeSafeMaxDustToDraw(1500, 4200, 6000) == 4200 &&
+            ParticleBudgetPatch.ComputeSafeMaxDustToDraw(0, 120, 6000) == 6000 &&
+            ParticleBudgetPatch.ComputeSafeMaxDustToDraw(1500, 6500, 6000) == 6000,
+            "ComputeSafeMaxDustToDraw must bound active high-water safely inside vanilla maxDustToDraw.");
+        var dustArr = new Dust[6001];
+        dustArr[250] = new Dust { active = true };
+        dustArr[1800] = new Dust { active = true };
+        int obs = -1, spw = 0;
+        bool cnt = false;
+        Assert(!ParticleBudgetPatch.IsDustBudgetFull(dustArr, 1500, 1500, ref obs, ref spw, ref cnt, out int hi) &&
+            obs == 1 && hi == 250,
+            "Bounded IsDustBudgetFull scan must stop at scanLimit and report highestActive.");
+        cnt = false; obs = -1;
+        Assert(!ParticleBudgetPatch.IsDustBudgetFull(dustArr, 1500, 6000, ref obs, ref spw, ref cnt, out hi) &&
+            obs == 2 && hi == 1800,
+            "Full probe scan must find active high-slot dust at index 1800.");
+        using (var doDrawDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(Main).GetMethod("DoDraw", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, new[] { typeof(GameTime) }, null)!))
+        using (var doDrawIl = new ILContext(doDrawDmd.Definition))
+        {
+            doDrawIl.Invoke(il => Assert(ParticleBudgetPatch.TryPatchDoDrawEmptyParticleAndTextBatches(il),
+                "Main.DoDraw empty particle/text SpriteBatch guard IL pattern must match game IL."));
+        }
+
+        // TileDrawBatchPatch empty solid TileBatch skip IL match.
+        using (var solidDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(Main).GetMethod("DoDraw_Tiles_Solid", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null)!))
+        using (var solidIl = new ILContext(solidDmd.Definition))
+        {
+            solidIl.Invoke(il => Assert(TileDrawBatchPatch.TryApplySkipEmptySolidTileBatch(il),
+                "Main.DoDraw_Tiles_Solid empty TileBatch guard IL pattern must match game IL."));
+        }
+
+        // EngineFastPathPatch per-renderer LiquidPrepareKey reuse.
+        var liqVis = new EngineFastPathPatch.LiquidVisibility();
+        var liqArea = new Rectangle(10, 20, 80, 50);
+        var liqKey = new EngineFastPathPatch.LiquidPrepareKey(liqArea, 42u, 1, 2, 0);
+        Assert(!liqVis.CanReuse(liqKey, liqArea), "Fresh LiquidVisibility must not reuse.");
+        liqVis.Prepared = liqKey;
+        Assert(liqVis.CanReuse(liqKey, liqArea), "Matching LiquidPrepareKey and cachedArea must reuse.");
+        Assert(!liqVis.CanReuse(liqKey with { FilterEpoch = 1 }, liqArea), "FilterEpoch bump must invalidate LiquidPrepareKey.");
+        Assert(!liqVis.CanReuse(liqKey, new Rectangle(11, 20, 80, 50)), "Mismatched cachedArea must invalidate LiquidPrepareKey.");
+
+        // Wave A S1-A: DrawSingleTile_SlicedBlock fullbright averaging & uniform/saturated collapse.
+        Tile plainTile = default;
+        uint fullbrightDark = WorldRenderFastPathPatch.ComputeFullbrightSlicePacked(
+            Vector3.Zero, Vector3.One, hasTint: false, isInactive: false, shouldShine: false, plainTile, 1);
+        Assert((fullbrightDark & 0xFFu) == 127u && ((fullbrightDark >> 8) & 0xFFu) == 127u && ((fullbrightDark >> 16) & 0xFFu) == 127u,
+            "Fullbright sliced block must average (1 + tileLight) * 0.5f, not snap to pure white.");
+        Span<uint> packedBuf = stackalloc uint[9];
+        Vector3[] saturatedSlices = new Vector3[9];
+        for (int i = 0; i < 9; i++) saturatedSlices[i] = new Vector3(1.0f + i * 0.05f, 1.1f, 1.2f);
+        Assert(WorldRenderFastPathPatch.TryPackUniformSlices(
+                saturatedSlices, Vector3.One, Vector3.One, false, false, false, plainTile, 1, packedBuf, out uint satPacked) &&
+            satPacked == 0xFFFFFFFFu,
+            "Saturated sunlit slices (>1.0f) clamping to 255 must collapse to a single quad.");
+        Vector3[] gradientSlices = new Vector3[9];
+        for (int i = 0; i < 9; i++) gradientSlices[i] = new Vector3(i * 0.1f);
+        Assert(!WorldRenderFastPathPatch.TryPackUniformSlices(
+                gradientSlices, new Vector3(0.5f), Vector3.One, false, false, false, plainTile, 1, packedBuf, out _) &&
+            packedBuf[0] != packedBuf[8],
+            "Gradient slices must NOT collapse and must preserve per-slice packed colors.");
+
+        // Wave A S2: Main.DrawBackground dirt-layer cull bounds + IL hook pattern match + dark single-tile skip.
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(true, 0f, false, false, 1f, 1f, 100, 400, 300.0, 4200, 1200) &&
+            !WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0.1f, false, false, 1f, 1f, 100, 400, 300.0, 4200, 1200) &&
+            !WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, true, false, 1f, 1f, 100, 400, 300.0, 4200, 1200) &&
+            !WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, true, 1f, 1f, 100, 400, 300.0, 4200, 1200) &&
+            !WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 0.75f, 1f, 100, 400, 300.0, 4200, 1200) &&
+            !WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 303, 300.0, 4200, 1200) &&
+            !WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 945, 300.0, 4200, 1200, screenHeight: 1080, offScreenRange: 192) &&
+            WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 935, 300.0, 4200, 1200, screenHeight: 1080, offScreenRange: 192) &&
+            !WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 1, 400, 300.0, 4200, 1200) &&
+            WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 304, 300.0, 4200, 1200),
+            "Dirt-layer cull bounds must protect seams, zoom-out, remix, shimmer, subworlds, and borders.");
+        using (var bgDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(Main).GetMethod("DrawBackground", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null)!))
+        using (var bgIl = new ILContext(bgDmd.Definition))
+        {
+            bgIl.Invoke(il => Assert(WorldRenderFastPathPatch.TryPatchDrawBackgroundDirtCull(il),
+                "Main.DrawBackground dirt-layer cull IL pattern must match game IL."));
+        }
+        using (var dstDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(Terraria.GameContent.Drawing.TileDrawing).GetMethod("DrawSingleTile",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null,
+                new[] { typeof(Terraria.DataStructures.TileDrawInfo), typeof(bool), typeof(int), typeof(Vector2), typeof(Vector2), typeof(int), typeof(int) }, null)!))
+        using (var dstIl = new ILContext(dstDmd.Definition))
+        {
+            dstIl.Invoke(il => Assert(WorldRenderFastPathPatch.TryPatchDarkSingleTileSkip(il),
+                "TileDrawing.DrawSingleTile post-tileLight dark-skip IL pattern must match game IL."));
+        }
+
+        // Wave A S3: RenderTargetCachePatch stationary target reuse, LightMap diff, bgHash, and wall-crack guards.
+        Assert(RenderTargetCachePatch.CanReuseStationaryTarget(
+                true, true, true, true,
+                new Vector2(100.25f, 200.5f), new Vector2(100.255f, 200.505f),
+                Vector2.One, Vector2.One, 192, 192,
+                LightMode.Color, LightMode.Color, 5, 5, 10, 10, 7u, 7u) &&
+            !RenderTargetCachePatch.CanReuseStationaryTarget(
+                true, true, false, true,
+                new Vector2(100f, 200f), new Vector2(100f, 200f),
+                Vector2.One, Vector2.One, 192, 192,
+                LightMode.Color, LightMode.Color, 5, 5, 10, 10, 7u, 7u) &&
+            !RenderTargetCachePatch.CanReuseStationaryTarget(
+                true, true, true, true,
+                new Vector2(100.0f, 200.0f), new Vector2(100.02f, 200.0f),
+                Vector2.One, Vector2.One, 192, 192,
+                LightMode.Color, LightMode.Color, 5, 5, 10, 10, 7u, 7u) &&
+            !RenderTargetCachePatch.CanReuseStationaryTarget(
+                true, true, true, true,
+                new Vector2(100f, 200f), new Vector2(100f, 200f),
+                Vector2.One, Vector2.One, 192, 192,
+                LightMode.Color, LightMode.Color, 5, 5, 10, 11, 7u, 7u),
+            "Stationary RT cache must enforce target readiness, sub-pixel position tolerance, and lighting epochs.");
+        var lmA = new Vector3[16];
+        var lmB = new Vector3[16];
+        for (int i = 0; i < 16; i++) lmA[i] = lmB[i] = new Vector3(0.25f, 0.5f, 0.75f);
+        var lmArea = new Rectangle(10, 20, 4, 4);
+        Assert(!RenderTargetCachePatch.DidLightMapChange(lmArea, lmArea, lmA, lmB),
+            "Bit-identical active/working lightmaps must report unchanged.");
+        lmB[15] = new Vector3(0.26f, 0.5f, 0.75f);
+        Assert(RenderTargetCachePatch.DidLightMapChange(lmArea, lmArea, lmA, lmB),
+            "Any changed light cell must trigger LightMap diff.");
+        Vector2 posA = new Vector2(100f, 200f);
+        Vector2 posB = new Vector2(116f, 200f);
+        Assert(!RenderTargetCachePatch.ShouldDiffLightMapOnPresent(false, posA, false, posA, false, posA, posA) &&
+            !RenderTargetCachePatch.ShouldDiffLightMapOnPresent(true, posA, true, posA, true, posA, posB) &&
+            RenderTargetCachePatch.ShouldDiffLightMapOnPresent(true, posA, false, posB, false, posB, posA),
+            "OnLightingPresent must skip LightMap diff while camera is moving.");
+        uint bgH1 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, true, 0xFF808080u, 3, 1f);
+        uint bgH2 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, false, 0xFF808080u, 3, 1f);
+        uint bgH3 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, true, 0xFF808080u, 4, 1f);
+        Assert(bgH1 != bgH2 && bgH1 != bgH3, "Background stationary hash must capture state changes.");
+        var hitTile = new HitTile();
+        hitTile.data[0].type = 1; hitTile.data[0].damage = 50;
+        Assert(!RenderTargetCachePatch.HasActiveWallCracks(hitTile), "Tile cracks must not invalidate stationary wall RT.");
+        hitTile.data[1].type = 2; hitTile.data[1].damage = 20;
+        Assert(RenderTargetCachePatch.HasActiveWallCracks(hitTile), "Wall cracks must invalidate stationary wall RT.");
+
+        // Wave A B2 + Wave B B4: CanSkipSurfaceSky + WorldGen.CheckRoom O(1) visited table & IL match.
+        Assert(!SimulationAndWorldFastPathPatch.CanSkipSurfaceSky(
+                topY: (300f + 3f) * 16f, bottomY: (300f + 70f) * 16f, worldSurface: 300.0, maxTilesY: 2400, zoomY: 1f, activeSkies: 0) &&
+            SimulationAndWorldFastPathPatch.CanSkipSurfaceSky(
+                topY: (300f + 5f) * 16f, bottomY: (300f + 70f) * 16f, worldSurface: 300.0, maxTilesY: 2400, zoomY: 1f, activeSkies: 0) &&
+            !SimulationAndWorldFastPathPatch.CanSkipSurfaceSky(
+                topY: (300f + 5f) * 16f, bottomY: (300f + 70f) * 16f, worldSurface: 300.0, maxTilesY: 2400, zoomY: 0.75f, activeSkies: 0),
+            "CanSkipSurfaceSky must protect surface seam and zoomed-out views.");
+        SimulationAndWorldFastPathPatch.ResetRoomVisitedTableForTest();
+        int[] rx = new int[3200];
+        int[] ry = new int[3200];
+        int nRoom = 0;
+        for (int i = 0; i < 800; i++)
+        {
+            Assert(!SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(100 + (i % 40), 200 + (i / 40), nRoom, 750, rx, ry),
+                "Fresh room tile must report not visited.");
+            rx[nRoom] = 100 + (i % 40);
+            ry[nRoom] = 200 + (i / 40);
+            nRoom++;
+        }
+        Assert(SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(100, 200, nRoom, 750, rx, ry),
+            "Duplicate room tile must be detected in O(1).");
+        rx[0] = 777; ry[0] = 888;
+        Assert(SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(777, 888, numRoomTiles: 1, maxRoomTiles: 750, rx, ry),
+            "Mismatched numRoomTiles must re-sync from roomX/roomY.");
+        Assert(!SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(777, 888, numRoomTiles: 0, maxRoomTiles: 750, rx, ry),
+            "numRoomTiles == 0 must clear prior room tiles.");
+        using (var roomDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(WorldGen).GetMethod(nameof(WorldGen.CheckRoom), BindingFlags.Static | BindingFlags.Public, null, new[] { typeof(int), typeof(int) }, null)!))
+        using (var roomIl = new ILContext(roomDmd.Definition))
+        {
+            roomIl.Invoke(il => Assert(SimulationAndWorldFastPathPatch.TryPatchCheckRoomVisitedLookup(il),
+                "WorldGen.CheckRoom O(1) visited IL pattern must match game IL."));
+        }
+
+        // Wave C1: Non-glowing vanilla vine classification.
+        Assert(WorldRenderFastPathPatch.IsNonGlowingVanillaVine(52) &&
+            WorldRenderFastPathPatch.IsNonGlowingVanillaVine(62) &&
+            !WorldRenderFastPathPatch.IsNonGlowingVanillaVine(528) &&
+            !WorldRenderFastPathPatch.IsNonGlowingVanillaVine((ushort)TileID.Count),
+            "Glowing and modded vines must never be dark-skipped.");
+
+        // CoreCLR JIT validation for all newly added [UnsafeAccessor] methods.
+        foreach (var (declType, name) in new (Type, string)[]
+        {
+            (typeof(WorldRenderFastPathPatch), "TileDrawingLocalPlayerRef"),
+            (typeof(WorldRenderFastPathPatch), "TileDrawingHighQualLightRef"),
+            (typeof(WorldRenderFastPathPatch), "TileDrawingMedQualLightRef"),
+            (typeof(WorldRenderFastPathPatch), "TileDrawingIsActiveRef"),
+            (typeof(WorldRenderFastPathPatch), "TileDrawingRandRef"),
+            (typeof(TileDrawBatchPatch), "SceneMetricsTileCountsRef"),
+            (typeof(TileDrawBatchPatch), "SceneMetricsLiquidCountsRef"),
+            (typeof(TileDrawBatchPatch), "SceneMetricsOreFinderListRef"),
+            (typeof(SimulationAndWorldFastPathPatch), "WaterfallFindCountRef"),
+            (typeof(RenderTargetCachePatch), "LightingActiveMapRef"),
+            (typeof(RenderTargetCachePatch), "LightingWorkingMapRef"),
+            (typeof(RenderTargetCachePatch), "LightingActiveAreaRef"),
+            (typeof(RenderTargetCachePatch), "LightingWorkingAreaRef"),
+            (typeof(RenderTargetCachePatch), "LightMapColorsRef"),
+        })
+        {
+            MethodInfo? m = declType.GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic);
+            Assert(m is not null, $"Missing UnsafeAccessor {declType.Name}.{name}.");
+            RuntimeHelpers.PrepareMethod(m!.MethodHandle);
+        }
+    }
+
+    private static void TestBetaV4PortedOptimizationsAndV1()
+    {
+        // 1. AdpfPatch: NotifyModLoadExit clears Content/modLoading before restoring GameplayInterruptible.
+        var stateCalls = new List<(bool Loading, AndroidGameStateMode Mode)>();
+        IAndroidBridge recorder = GameStateRecorderBridge.Create(stateCalls);
+        AdpfPatch.NotifyModLoadExit(recorder, remainingLoadingDepth: 0);
+        Assert(stateCalls.Count == 2 &&
+               stateCalls[0] == (false, AndroidGameStateMode.Content) &&
+               stateCalls[1] == (false, AndroidGameStateMode.GameplayInterruptible),
+            "NotifyModLoadExit(depth=0) must explicitly clear Content before setting GameplayInterruptible.");
+        stateCalls.Clear();
+        AdpfPatch.NotifyModLoadExit(recorder, remainingLoadingDepth: 1);
+        Assert(stateCalls.Count == 2 &&
+               stateCalls[0] == (false, AndroidGameStateMode.Content) &&
+               stateCalls[1] == (true, AndroidGameStateMode.GameplayInterruptible),
+            "NotifyModLoadExit(depth>0) must clear Content while keeping GameplayInterruptible loading.");
+        Assert(AdpfPatch.ResolveAdpfTargetFps(0, preferMaxThroughput: true) == 120 &&
+               AdpfPatch.ResolveAdpfTargetFps(60, preferMaxThroughput: true) == 60,
+            "Uncapped ADPF must stay anchored at 120 Hz.");
+        Assert(AdpfPatch.ResolveSpikeThresholdNanos(0, 8_333_333L) == 8_333_333L * 85 / 100,
+            "ADPF spike threshold must use 85% of budget.");
+
+        // 2. MinimapExportFastPathPatch: DrawToMap_Section layout, DoDraw IL batching, and column-major fill.
+        Assert(MinimapExportFastPathPatch.VerifyDrawToMapSectionLayout(),
+            "DrawToMap_Section layout verification must succeed on tModLoader Main.");
+        using (var mapDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(Main).GetMethod("DoDraw", BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(GameTime) }, null)!))
+        using (var mapIl = new ILContext(mapDmd.Definition))
+        {
+            mapIl.Invoke(il => Assert(MinimapExportFastPathPatch.TryPatchDoDrawMapSectionBatch(il),
+                "Minimap.BatchMapSectionsInDoDraw IL pattern must match Main.DoDraw."));
+        }
+        foreach (string name in new[] { "MapColorCacheArrayRef", "MapTargetRef", "InitMapRef", "MapSectionTextureRef", "CheckMap" })
+        {
+            MethodInfo? m = typeof(MinimapExportFastPathPatch).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic);
+            Assert(m is not null, $"Missing MinimapExportFastPathPatch UnsafeAccessor {name}.");
+            RuntimeHelpers.PrepareMethod(m!.MethodHandle);
+        }
+
+        // 3. V1 GpuBandwidthFastPathPatch: exact SpriteEffect preserves rasterizer cache; custom/null invalidates.
+        Assert(GpuBandwidthFastPathPatch.ShouldInvalidateRasterCacheForEffect(null),
+            "Null effect must invalidate rasterizer cache.");
+        Effect customEffect = (Effect)RuntimeHelpers.GetUninitializedObject(typeof(Effect));
+        Assert(GpuBandwidthFastPathPatch.ShouldInvalidateRasterCacheForEffect(customEffect),
+            "Base/custom Effect must invalidate rasterizer cache.");
+        Type? spriteEffectType = typeof(Effect).Assembly.GetType("Microsoft.Xna.Framework.Graphics.SpriteEffect");
+        Assert(spriteEffectType is not null, "FNA SpriteEffect type must resolve.");
+        Effect spriteEffect = (Effect)RuntimeHelpers.GetUninitializedObject(spriteEffectType!);
+        Assert(!GpuBandwidthFastPathPatch.ShouldInvalidateRasterCacheForEffect(spriteEffect),
+            "Exact built-in SpriteEffect must preserve rasterizer cache.");
+        Effect basicEffect = (Effect)RuntimeHelpers.GetUninitializedObject(typeof(BasicEffect));
+        Assert(GpuBandwidthFastPathPatch.ShouldInvalidateRasterCacheForEffect(basicEffect),
+            "Non-SpriteEffect built-in effects (BasicEffect) must invalidate rasterizer cache.");
+        MethodInfo? parentEffRef = typeof(GpuBandwidthFastPathPatch).GetMethod("EffectPassParentEffectRef", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert(parentEffRef is not null, "Missing GpuBandwidthFastPathPatch.EffectPassParentEffectRef.");
+        RuntimeHelpers.PrepareMethod(parentEffRef!.MethodHandle);
+
+        // 4. GcTuningPatch low-RAM threshold & independent critical trim cooldown + PerfConfig low preset.
+        Assert(!PerfConfig.CreateLowPreset().GcSustainedLowLatency,
+            "Low preset must disable GcSustainedLowLatency.");
+        Assert(!GcTuningPatch.ShouldUseSustainedLowLatency("high", null, is64BitProcess: true, totalAvailableMemoryBytes: 1024L * 1024L * 1024L),
+            "<=1280 MiB heap limit must disable SustainedLowLatency.");
+        Assert(GcTuningPatch.ShouldUseSustainedLowLatency("high", null, is64BitProcess: true, totalAvailableMemoryBytes: 3600L * 1024L * 1024L),
+            "6 GiB heap limit must keep SustainedLowLatency enabled.");
+        long lastTrim = 0, lastCrit = 0;
+        Assert(GcTuningPatch.ShouldRunAndroidMemoryTrimCollect(GcTuningPatch.MemoryTrimAction.TrimNonCritical, 1000, ref lastTrim, ref lastCrit),
+            "First non-critical trim must run.");
+        Assert(GcTuningPatch.ShouldRunAndroidMemoryTrimCollect(GcTuningPatch.MemoryTrimAction.TrimCritical, 2000, ref lastTrim, ref lastCrit),
+            "Critical trim must not be blocked by recent non-critical trim.");
+        Assert(!GcTuningPatch.ShouldRunAndroidMemoryTrimCollect(GcTuningPatch.MemoryTrimAction.TrimCritical, 3000, ref lastTrim, ref lastCrit),
+            "Repeated critical trim inside cooldown must be suppressed.");
+
+        // 5. FrameRate.Patcher fixed-step catch-up cap & ModLoadFastPathPatch worker scaling.
+        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(10, isFixedTimeStep: true, Terraria.Enums.FrameSkipMode.Subtle),
+            "FrameSkipMode.Subtle must never trigger fixed-step catch-up capping.");
+        Assert(FrameRate.Patcher.ShouldCapFixedStepCatchUp(FrameRate.Patcher.MaxFixedStepUpdatesPerDraw, isFixedTimeStep: true, Terraria.Enums.FrameSkipMode.On),
+            "FrameSkipMode.On must cap at MaxFixedStepUpdatesPerDraw.");
+        Assert(ModLoadFastPathPatch.ResolveDeferredCombatWorkerCount(2) == 1 &&
+               ModLoadFastPathPatch.ResolveDeferredCombatWorkerCount(4) == 2 &&
+               ModLoadFastPathPatch.ResolveDeferredCombatWorkerCount(8) == 3,
+            "Deferred combat JIT worker count must scale across 2/4/8 cores.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false) == ModLoadFastPathPatch.DeferredJitPace.Pause,
+            "Deferred combat JIT must stay paused during active gameplay by default.");
+
+        // 6. CalamityPerfPatch typed blend/shader snapshotters.
+        var blendDict = new Dictionary<BlendState, List<object>>
+        {
+            [BlendState.AlphaBlend] = new List<object> { new object() },
+            [BlendState.Additive] = new List<object>(),
+        };
+        var blendSnap = new List<(BlendState Blend, System.Collections.IList List)>();
+        Assert(CalamityPerfPatch.TrySnapshotBlendLists(blendDict, blendSnap) &&
+               blendSnap.Count == 1 &&
+               ReferenceEquals(blendSnap[0].Blend, BlendState.AlphaBlend),
+            "Typed Calamity blend snapshotter must return only non-empty buckets.");
+        var shaderDict = new Dictionary<Effect, Dictionary<BlendState, List<object>>>
+        {
+            [customEffect] = blendDict,
+        };
+        var shaderSnap = new List<(Effect Effect, BlendState Blend, System.Collections.IList List)>();
+        Assert(CalamityPerfPatch.TrySnapshotShaderLists(shaderDict, shaderSnap) &&
+               shaderSnap.Count == 1 &&
+               ReferenceEquals(shaderSnap[0].Effect, customEffect) &&
+               ReferenceEquals(shaderSnap[0].Blend, BlendState.AlphaBlend),
+            "Typed Calamity shader snapshotter must return only non-empty buckets.");
+    }
+
     private static void Assert(bool condition, string message)
     {
         if (!condition)
@@ -2119,6 +2499,28 @@ public class DisplayBridge : DispatchProxy
         args![0] = 1280;
         args[1] = 720;
         return true;
+    }
+}
+
+public class GameStateRecorderBridge : DispatchProxy
+{
+    private List<(bool Loading, AndroidGameStateMode Mode)> _calls = null!;
+
+    public static IAndroidBridge Create(List<(bool Loading, AndroidGameStateMode Mode)> calls)
+    {
+        IAndroidBridge proxy = DispatchProxy.Create<IAndroidBridge, GameStateRecorderBridge>();
+        ((GameStateRecorderBridge)(object)proxy)._calls = calls;
+        return proxy;
+    }
+
+    protected override object? Invoke(MethodInfo? target, object?[]? args)
+    {
+        if (target?.Name == nameof(IAndroidBridge.SetGameState))
+        {
+            _calls.Add(((bool)args![0]!, (AndroidGameStateMode)args[1]!));
+            return null;
+        }
+        return target?.ReturnType.IsValueType == true ? Activator.CreateInstance(target.ReturnType) : null;
     }
 }
 internal sealed class FakeParticleRenderer { }

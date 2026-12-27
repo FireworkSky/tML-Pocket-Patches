@@ -6,6 +6,7 @@ using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
+using Mono.Cecil.Cil;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
@@ -29,6 +30,7 @@ public static class RenderTargetCachePatch
     private const int ExtraScanMarginPixels = 64;
     private const int EmptyRecheckFrameInterval = 4;
     private const float EmptyRecheckMovePixelsSq = 64f * 64f;
+    internal const float DefaultApproachingEdgeFraction = 0.65f;
     internal const int PhaseTilesMask = 1 << 0;
     internal const int PhaseWallsMask = 1 << 1;
     internal const int PhaseBgWaterMask = 1 << 2;
@@ -86,6 +88,11 @@ public static class RenderTargetCachePatch
     private static int _cachedLastY;
     private static bool _cachedShimmerActive;
     private static ViewportScan _cachedScan;
+    private static bool _hasViewportTileBounds;
+    private static int _vpMinTileX;
+    private static int _vpMaxTileX;
+    private static int _vpMinTileY;
+    private static int _vpMaxTileY;
     private static int _forcedRenderNowCount;
     private static int _backbufferRestoreMatches;
     internal static string BackBufferRestoreStatus => _backbufferRestoreMatches > 0 ? "on" : "off";
@@ -199,13 +206,14 @@ public static class RenderTargetCachePatch
                 hookOrder));
 
             int compositeSkips = InstallEmptyCompositeSkips(created, hookOrder);
+            int rtUnbindSkips = InstallRedundantUnbindSkips(created);
             created.Insert(0, new StateResetDisposable());
 
             Console.WriteLine(
                 $"[MobilePerfRenderTarget] Active: cadence={_cadence}, parking={(_allowRoundRobinParking ? "on" : "mod")}, " +
                 $"emptySkip=(water:{(_allowWaterEmptySkip ? "on" : "mod")},bg:{(_allowBgEmptySkip ? "on" : "mod")}," +
                 $"wall:{(_allowWallEmptySkip ? "on" : "mod")},black:{(_allowBlackEmptySkip ? "on" : "mod")}), " +
-                $"compositeSkip={compositeSkips}/2, backbufferRestore={BackBufferRestoreStatus}.");
+                $"compositeSkip={compositeSkips}/2, unbindSkip={rtUnbindSkips}/2, backbufferRestore={BackBufferRestoreStatus}.");
             return created;
         }
         catch
@@ -266,6 +274,183 @@ public static class RenderTargetCachePatch
         }
 
         return installed;
+    }
+
+    [ThreadStatic]
+    private static bool _inRenderTiles;
+
+    private static int InstallRedundantUnbindSkips(List<IDisposable> created)
+    {
+        int installed = 0;
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+        try
+        {
+            MethodInfo? renderBg = typeof(Main).GetMethod("RenderBackground", flags, null, Type.EmptyTypes, null);
+            if (renderBg is not null)
+            {
+                GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                    "Main.RenderBackgroundSkipMidUnbind",
+                    renderBg,
+                    TryPatchRenderBackgroundMidUnbind);
+                if (res.Hook is not null)
+                {
+                    created.Add(res.Hook);
+                    installed++;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderTarget] RenderBackground mid-unbind skip skipped: {ex.Message}");
+        }
+
+        try
+        {
+            MethodInfo? renderTiles = typeof(Main).GetMethod("RenderTiles", flags, null, Type.EmptyTypes, null);
+            MethodInfo? renderBlack = typeof(Main).GetMethod("RenderBlack", flags, null, Type.EmptyTypes, null);
+            if (renderTiles is not null && renderBlack is not null &&
+                !IlConflictGuard.Inspect(renderTiles).HasExternalILHooks &&
+                !IlConflictGuard.Inspect(renderTiles).HasExternalDetours &&
+                !IlConflictGuard.Inspect(renderBlack).HasExternalILHooks &&
+                !IlConflictGuard.Inspect(renderBlack).HasExternalDetours)
+            {
+                GuardedHookResult tilesRes = IlConflictGuard.TryInstallILHook(
+                    "Main.RenderTilesMarkBlackNested",
+                    renderTiles,
+                    TryPatchRenderTilesMarkBlackNested);
+                GuardedHookResult blackRes = tilesRes.Hook is not null
+                    ? IlConflictGuard.TryInstallILHook(
+                        "Main.RenderBlackSkipNestedUnbind",
+                        renderBlack,
+                        TryPatchRenderBlackSkipNestedUnbind)
+                    : default!;
+                if (tilesRes.Hook is not null && blackRes.Hook is not null)
+                {
+                    created.Add(tilesRes.Hook);
+                    created.Add(blackRes.Hook);
+                    installed++;
+                }
+                else
+                {
+                    tilesRes.Hook?.Dispose();
+                    blackRes.Hook?.Dispose();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderTarget] RenderBlack nested-unbind skip skipped: {ex.Message}");
+        }
+
+        return installed;
+    }
+
+    internal static bool TryPatchRenderBackgroundMidUnbind(ILContext il)
+    {
+        // Replace: GraphicsDevice.SetRenderTarget(null); immediately followed by GraphicsDevice.SetRenderTarget(backgroundTarget);
+        var instrs = il.Instrs;
+        for (int i = 0; i + 8 < instrs.Count; i++)
+        {
+            if (instrs[i].OpCode == CecilOpCodes.Ldarg_0 &&
+                instrs[i + 1].Operand is MethodReference gd1 && gd1.Name == "get_GraphicsDevice" &&
+                instrs[i + 2].OpCode == CecilOpCodes.Ldnull &&
+                instrs[i + 3].OpCode == CecilOpCodes.Callvirt &&
+                instrs[i + 3].Operand is MethodReference setRt1 && setRt1.Name == "SetRenderTarget" && setRt1.Parameters.Count == 1 &&
+                instrs[i + 4].OpCode == CecilOpCodes.Ldarg_0 &&
+                instrs[i + 5].Operand is MethodReference gd2 && gd2.Name == "get_GraphicsDevice" &&
+                instrs[i + 6].OpCode == CecilOpCodes.Ldarg_0 &&
+                instrs[i + 7].Operand is FieldReference bgField && bgField.Name == "backgroundTarget" &&
+                instrs[i + 8].OpCode == CecilOpCodes.Callvirt &&
+                instrs[i + 8].Operand is MethodReference setRt2 && setRt2.Name == "SetRenderTarget" && setRt2.Parameters.Count == 1)
+            {
+                for (int k = 0; k < 4; k++)
+                {
+                    instrs[i + k].OpCode = CecilOpCodes.Nop;
+                    instrs[i + k].Operand = null;
+                }
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool TryPatchRenderTilesMarkBlackNested(ILContext il)
+    {
+        var c = new ILCursor(il);
+        if (!c.TryGotoNext(MoveType.Before, i =>
+            (i.OpCode == CecilOpCodes.Call || i.OpCode == CecilOpCodes.Callvirt) &&
+            i.Operand is MethodReference mr &&
+            mr.Name == "RenderBlack" &&
+            mr.DeclaringType.FullName == "Terraria.Main"))
+        {
+            return false;
+        }
+
+        // Guard `this.RenderBlack()` with _inRenderTiles = true / false via try/finally.
+        // Include the preceding `ldarg.0` so the evaluation stack is empty at try entry.
+        var callInstr = c.Next!;
+        var afterCall = callInstr.Next;
+        if (afterCall is null || callInstr.Previous?.OpCode != CecilOpCodes.Ldarg_0)
+        {
+            return false;
+        }
+
+        c.Index--; // before `ldarg.0`
+        MethodReference setNested = il.Import(typeof(RenderTargetCachePatch).GetMethod(
+            nameof(SetInRenderTiles), BindingFlags.Static | BindingFlags.NonPublic)!);
+        c.MoveAfterLabels();
+        c.Emit(CecilOpCodes.Ldc_I4_1);
+        var insertedTryStart = c.Prev!;
+        c.Emit(CecilOpCodes.Call, setNested);
+        c.Index += 2; // move past `ldarg.0; call RenderBlack()`
+        c.Emit(CecilOpCodes.Leave, afterCall);
+        c.Emit(CecilOpCodes.Ldc_I4_0);
+        var insertedFinallyStart = c.Prev!;
+        c.Emit(CecilOpCodes.Call, setNested);
+        c.Emit(CecilOpCodes.Endfinally);
+
+        il.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Finally)
+        {
+            TryStart = insertedTryStart,
+            TryEnd = insertedFinallyStart,
+            HandlerStart = insertedFinallyStart,
+            HandlerEnd = afterCall,
+        });
+        return true;
+    }
+
+    internal static bool TryPatchRenderBlackSkipNestedUnbind(ILContext il)
+    {
+        var instrs = il.Instrs;
+        for (int i = 0; i + 3 < instrs.Count; i++)
+        {
+            if (instrs[i].OpCode == CecilOpCodes.Ldarg_0 &&
+                instrs[i + 1].Operand is MethodReference gd && gd.Name == "get_GraphicsDevice" &&
+                instrs[i + 2].OpCode == CecilOpCodes.Ldnull &&
+                instrs[i + 3].OpCode == CecilOpCodes.Callvirt &&
+                instrs[i + 3].Operand is MethodReference setRt && setRt.Name == "SetRenderTarget" && setRt.Parameters.Count == 1)
+            {
+                MethodReference helper = il.Import(typeof(RenderTargetCachePatch).GetMethod(
+                    nameof(UnbindRenderBlackTarget), BindingFlags.Static | BindingFlags.NonPublic)!);
+                instrs[i + 3].OpCode = CecilOpCodes.Call;
+                instrs[i + 3].Operand = helper;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void SetInRenderTiles(bool value) => _inRenderTiles = value;
+
+    private static void UnbindRenderBlackTarget(GraphicsDevice gd, RenderTarget2D? target)
+    {
+        if (!_inRenderTiles || target is not null)
+        {
+            gd.SetRenderTarget(target);
+        }
     }
 
     private static bool TryPatchDoDrawEmptyTargets(ILContext il)
@@ -601,6 +786,7 @@ public static class RenderTargetCachePatch
 
         Vector2 currentZoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
         int currentOffScreenRange = Main.offScreenRange;
+        UpdateViewportTileBounds(Main.screenPosition, Main.screenWidth, Main.screenHeight, currentOffScreenRange, currentZoom);
 
         if (Main.renderNow)
         {
@@ -678,6 +864,7 @@ public static class RenderTargetCachePatch
                     _bgCleanEmpty,
                     Main.sceneWaterPos,
                     _waterCleanEmpty,
+                    thresholdFraction: DefaultApproachingEdgeFraction,
                     zoomX: currentZoom.X,
                     zoomY: currentZoom.Y,
                     screenWidth: Main.screenWidth,
@@ -858,9 +1045,80 @@ public static class RenderTargetCachePatch
         orig(main, width, height);
     }
 
+    internal static void ComputePaddedViewportTileBounds(
+        Vector2 screenPosition,
+        int screenWidth,
+        int screenHeight,
+        int offScreenRange,
+        Vector2 zoom,
+        int maxTilesX,
+        int maxTilesY,
+        out int minTileX,
+        out int maxTileX,
+        out int minTileY,
+        out int maxTileY)
+    {
+        int padPx = Math.Max(0, offScreenRange) + ExtraScanMarginPixels;
+        float viewLeft = screenPosition.X;
+        float viewTop = screenPosition.Y;
+        float viewRight = viewLeft + screenWidth;
+        float viewBottom = viewTop + screenHeight;
+        if (zoom.X > 0.05f && zoom.X < 1f)
+        {
+            float extraX = screenWidth * (1f / zoom.X - 1f) * 0.5f;
+            viewLeft -= extraX;
+            viewRight += extraX;
+        }
+        if (zoom.Y > 0.05f && zoom.Y < 1f)
+        {
+            float extraY = screenHeight * (1f / zoom.Y - 1f) * 0.5f;
+            viewTop -= extraY;
+            viewBottom += extraY;
+        }
+
+        int lastTileX = Math.Max(0, maxTilesX - 1);
+        int lastTileY = Math.Max(0, maxTilesY - 1);
+        minTileX = Math.Clamp((int)((viewLeft - padPx) / 16f), 0, lastTileX);
+        maxTileX = Math.Clamp((int)((viewRight + padPx) / 16f) + 1, minTileX, lastTileX);
+        minTileY = Math.Clamp((int)((viewTop - padPx) / 16f), 0, lastTileY);
+        maxTileY = Math.Clamp((int)((viewBottom + padPx) / 16f) + 1, minTileY, lastTileY);
+    }
+
+    internal static bool DoesTileRectOverlapBounds(
+        int minX, int minY, int maxX, int maxY,
+        int boundMinX, int boundMinY, int boundMaxX, int boundMaxY) =>
+        maxX >= boundMinX && minX <= boundMaxX && maxY >= boundMinY && minY <= boundMaxY;
+
+    internal static bool IsTileRectNearViewport(int minX, int minY, int maxX, int maxY)
+    {
+        if (!_hasViewportTileBounds || Main.gameMenu || Main.dedServ)
+        {
+            return true;
+        }
+
+        return DoesTileRectOverlapBounds(minX, minY, maxX, maxY, _vpMinTileX, _vpMinTileY, _vpMaxTileX, _vpMaxTileY);
+    }
+
+    private static void UpdateViewportTileBounds(Vector2 screenPosition, int screenWidth, int screenHeight, int offScreenRange, Vector2 zoom)
+    {
+        int maxW = Math.Min(Main.maxTilesX, Main.tile.Width);
+        int maxH = Math.Min(Main.maxTilesY, Main.tile.Height);
+        if (maxW <= 0 || maxH <= 0 || screenWidth <= 0 || screenHeight <= 0)
+        {
+            _hasViewportTileBounds = false;
+            return;
+        }
+
+        ComputePaddedViewportTileBounds(
+            screenPosition, screenWidth, screenHeight, offScreenRange, zoom, maxW, maxH,
+            out _vpMinTileX, out _vpMaxTileX, out _vpMinTileY, out _vpMaxTileY);
+        _hasViewportTileBounds = true;
+    }
+
     private static void OnSquareFrame(SquareFrameOrig orig, int i, int j, bool resetFrame)
     {
-        if (!SuppressOffscreenFrameDirty)
+        // Ignore off-viewport world ticks (grass/vines/spread) so random distant tile framing does not unpark RT cadence.
+        if (!SuppressOffscreenFrameDirty && IsTileRectNearViewport(i, j, i, j))
         {
             unchecked
             {
@@ -1085,6 +1343,7 @@ public static class RenderTargetCachePatch
         _lastEmptyRecheckFrame = -EmptyRecheckFrameInterval;
         _lastEmptyRecheckPos = Vector2.Zero;
         _hasTileRectCache = false;
+        _hasViewportTileBounds = false;
         SuppressOffscreenFrameDirty = false;
         ClearEmptyFlags();
     }

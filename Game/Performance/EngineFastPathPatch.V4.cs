@@ -1383,7 +1383,20 @@ internal static partial class EngineFastPathPatch
     private static void OnSectionTileFrame(SectionTileFrameOrig orig, int startX, int startY, int endX, int endY)
     {
         orig(startX, startY, endX, endY);
-        NotifyWorldTilesMutated(liquidChanged: true);
+        unchecked
+        {
+            _adjTileEpoch++;
+            _liquidMutationEpoch++;
+        }
+
+        _hasLiquidScanCache = false;
+        _hasPreparedLiquidCache = false;
+
+        if (!RenderTargetCachePatch.SuppressOffscreenFrameDirty &&
+            RenderTargetCachePatch.IsTileRectNearViewport(startX, startY, endX, endY))
+        {
+            RenderTargetCachePatch.NotifyWorldTilesMutated(includeLiquid: true);
+        }
     }
 
     private static void OnMessageBufferGetData(MessageBufferGetDataOrig orig, MessageBuffer self, int start, int length, out int messageType)

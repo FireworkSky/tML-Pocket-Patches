@@ -534,17 +534,23 @@ internal static class Program
 
     private static void TestDeferredCombatJitPacing()
     {
-        // #23: DeferredCombat keeps warming gently during gameplay instead of pausing forever.
+        // Active unpaused gameplay pauses deferred JIT by default; explicit opt-in throttle still works.
         Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false)
+               == ModLoadFastPathPatch.DeferredJitPace.Pause,
+            "Active unpaused gameplay must pause deferred combat JIT by default.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false, allowInWorldThrottle: true)
                == ModLoadFastPathPatch.DeferredJitPace.Throttle,
-            "Combat methods must continue in Throttle pace during gameplay.");
-        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(100, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false)
+            "Explicit in-world throttle opt-in must still return Throttle for combat methods.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(100, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false, allowInWorldThrottle: true)
                == ModLoadFastPathPatch.DeferredJitPace.Pause,
             "Cold methods past combatCount must pause during active gameplay.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: true)
+               == ModLoadFastPathPatch.DeferredJitPace.Full,
+            "Paused world resumes deferred JIT at Full pace.");
         Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(100, 100, inGameMenu: true, isModLoaderLoading: false, isGamePaused: false)
                == ModLoadFastPathPatch.DeferredJitPace.Full,
             "Menu runs at Full background pace.");
-        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: true, isModLoaderLoading: true, isGamePaused: false)
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: true, isModLoaderLoading: true, isGamePaused: false, allowInWorldThrottle: true)
                == ModLoadFastPathPatch.DeferredJitPace.Pause,
             "ModLoader loading must pause deferred trickle.");
     }

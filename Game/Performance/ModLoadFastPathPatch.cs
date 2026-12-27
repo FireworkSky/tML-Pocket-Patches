@@ -647,7 +647,8 @@ internal static class ModLoadFastPathPatch
         int combatCount,
         bool inGameMenu,
         bool isModLoaderLoading,
-        bool isGamePaused)
+        bool isGamePaused,
+        bool allowInWorldThrottle = false)
     {
         if (isModLoaderLoading)
         {
@@ -659,10 +660,14 @@ internal static class ModLoadFastPathPatch
             return DeferredJitPace.Full;
         }
 
-        // #23: Never halt DeferredCombat (ModNPC/ModProjectile) forever when leaving the title menu;
-        // continue warming combat methods gently at Lowest thread priority so enemies/bosses/projectiles
-        // don't trigger 100-450ms synchronous main-thread JIT freezes in SP/MP.
-        return methodIndex < combatCount ? DeferredJitPace.Throttle : DeferredJitPace.Pause;
+        // Active unpaused gameplay pauses deferred JIT by default so CoreCLR JIT locks and
+        // background CPU bursts do not regress frame pacing; menu and pause screens warm at Full pace.
+        if (allowInWorldThrottle && methodIndex < combatCount)
+        {
+            return DeferredJitPace.Throttle;
+        }
+
+        return DeferredJitPace.Pause;
     }
 
     private static void StartDeferredJitTrickle(MethodBase[] methods, int combatCount)

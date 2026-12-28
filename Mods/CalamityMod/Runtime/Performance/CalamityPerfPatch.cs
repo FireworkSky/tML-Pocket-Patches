@@ -142,17 +142,21 @@ internal static partial class CalamityPerfPatch
         ResetState();
 
         var created = new List<IDisposable>();
-        if (!config.HotLoopPooling)
-        {
-            return created;
-        }
-
         if (!ModLoader.TryGetMod("CalamityMod", out Mod? calamityMod) || calamityMod?.Code is null)
         {
             return created;
         }
 
-        return InstallForAssembly(calamityMod.Code, calamityMod.Version.ToString());
+        // The music worker is independent of graphics pooling and particle budgets.
+        if (TryInstallMusicEventWait(calamityMod.Code) is { } musicWait)
+        {
+            created.Add(musicWait);
+        }
+        if (config.HotLoopPooling)
+        {
+            created.AddRange(InstallForAssembly(calamityMod.Code, calamityMod.Version.ToString()));
+        }
+        return created;
     }
 
     internal static IReadOnlyList<IDisposable> InstallForAssembly(Assembly calamityAsm, string versionLabel)

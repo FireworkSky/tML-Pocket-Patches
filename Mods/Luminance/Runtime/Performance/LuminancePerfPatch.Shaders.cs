@@ -379,33 +379,16 @@ internal static partial class LuminancePerfPatch
         EffectParamSlotCache slots = GetSlotCache(effect);
         Dictionary<string, object>? cache = _getScreenFilterParamCache?.Invoke(self);
         GraphicsDevice gd = Main.instance.GraphicsDevice;
+        Action<IDictionary, EffectParamSlotCache, Dictionary<string, object>?, GraphicsDevice>? typed = GetTypedDeferredTexSupplier(deferred.GetType());
+        if (typed is not null)
+        {
+            typed(deferred, slots, cache, gd);
+            return;
+        }
+
         foreach (DictionaryEntry entry in deferred)
         {
-            object? dt = entry.Value;
-            if (dt is null) continue;
-            int idx = _getDeferredTexIndex!(dt);
-            Texture2D? tex = _getDeferredTexTexture!(dt);
-            SamplerState? samp = _getDeferredTexSampler!(dt);
-            if (tex is not null)
-            {
-                if ((uint)idx < 16u)
-                {
-                    slots.TextureSize[idx]?.SetValue(new Vector2(tex.Width, tex.Height));
-                    cache?.Remove(TextureSizeParamNames[idx]);
-                }
-                else
-                {
-                    string sizeName = $"textureSize{idx}";
-                    slots.GetParam(sizeName)?.SetValue(tex.Size());
-                    cache?.Remove(sizeName);
-                }
-            }
-
-            gd.Textures[idx] = tex;
-            if (samp is not null)
-            {
-                gd.SamplerStates[idx] = samp;
-            }
+            SupplyDeferredTextureEntry(entry.Value, slots, cache, gd);
         }
     }
 
@@ -424,12 +407,20 @@ internal static partial class LuminancePerfPatch
 
         ActiveFiltersScratch.Clear();
         Func<object, float> getOpacity = _getScreenFilterOpacity!;
-        foreach (DictionaryEntry entry in filters)
+        Action<IDictionary, Func<object, float>, List<object>>? typedFilters = GetTypedFilterCollector(filters.GetType());
+        if (typedFilters is not null)
         {
-            object? f = entry.Value;
-            if (f is not null && getOpacity(f) > 0f)
+            typedFilters(filters, getOpacity, ActiveFiltersScratch);
+        }
+        else
+        {
+            foreach (DictionaryEntry entry in filters)
             {
-                ActiveFiltersScratch.Add(f);
+                object? f = entry.Value;
+                if (f is not null && getOpacity(f) > 0f)
+                {
+                    ActiveFiltersScratch.Add(f);
+                }
             }
         }
 
@@ -490,6 +481,124 @@ internal static partial class LuminancePerfPatch
             sb.Begin(SpriteSortMode.Deferred, BlendState.Opaque);
             sb.Draw(output, Vector2.Zero, Color.White);
             sb.End();
+        }
+    }
+
+    private static void SupplyDeferredTextureEntry(
+        object? dt, EffectParamSlotCache slots, Dictionary<string, object>? cache, GraphicsDevice gd)
+    {
+        if (dt is null) return;
+        int idx = _getDeferredTexIndex!(dt);
+        Texture2D? tex = _getDeferredTexTexture!(dt);
+        SamplerState? samp = _getDeferredTexSampler!(dt);
+        if (tex is not null)
+        {
+            if ((uint)idx < 16u)
+            {
+                slots.TextureSize[idx]?.SetValue(new Vector2(tex.Width, tex.Height));
+                cache?.Remove(TextureSizeParamNames[idx]);
+            }
+            else
+            {
+                string sizeName = $"textureSize{idx}";
+                slots.GetParam(sizeName)?.SetValue(tex.Size());
+                cache?.Remove(sizeName);
+            }
+        }
+
+        gd.Textures[idx] = tex;
+        if (samp is not null)
+        {
+            gd.SamplerStates[idx] = samp;
+        }
+    }
+
+    private static Func<IDictionary, Func<object, float>, bool>? GetTypedFilterAnyActive(Type dictType)
+    {
+        if (TypedFilterAnyActive.TryGetValue(dictType, out var cached)) return cached;
+        Func<IDictionary, Func<object, float>, bool>? built = null;
+        if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            Type[] args = dictType.GetGenericArguments();
+            MethodInfo m = typeof(LuminancePerfPatch)
+                .GetMethod(nameof(FilterAnyActiveTyped), BindingFlags.Static | BindingFlags.NonPublic)!
+                .MakeGenericMethod(args[0], args[1]);
+            built = (Func<IDictionary, Func<object, float>, bool>)Delegate.CreateDelegate(
+                typeof(Func<IDictionary, Func<object, float>, bool>), m);
+        }
+        TypedFilterAnyActive[dictType] = built;
+        return built;
+    }
+
+    private static bool FilterAnyActiveTyped<TKey, TValue>(IDictionary raw, Func<object, float> getOpacity)
+        where TKey : notnull
+    {
+        var dict = (Dictionary<TKey, TValue>)raw;
+        foreach (KeyValuePair<TKey, TValue> kv in dict)
+        {
+            if (kv.Value is object f && getOpacity(f) > 0f)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Action<IDictionary, Func<object, float>, List<object>>? GetTypedFilterCollector(Type dictType)
+    {
+        if (TypedFilterCollectors.TryGetValue(dictType, out var cached)) return cached;
+        Action<IDictionary, Func<object, float>, List<object>>? built = null;
+        if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            Type[] args = dictType.GetGenericArguments();
+            MethodInfo m = typeof(LuminancePerfPatch)
+                .GetMethod(nameof(CollectActiveFiltersTyped), BindingFlags.Static | BindingFlags.NonPublic)!
+                .MakeGenericMethod(args[0], args[1]);
+            built = (Action<IDictionary, Func<object, float>, List<object>>)Delegate.CreateDelegate(
+                typeof(Action<IDictionary, Func<object, float>, List<object>>), m);
+        }
+        TypedFilterCollectors[dictType] = built;
+        return built;
+    }
+
+    private static void CollectActiveFiltersTyped<TKey, TValue>(IDictionary raw, Func<object, float> getOpacity, List<object> dst)
+        where TKey : notnull
+    {
+        var dict = (Dictionary<TKey, TValue>)raw;
+        foreach (KeyValuePair<TKey, TValue> kv in dict)
+        {
+            if (kv.Value is object f && getOpacity(f) > 0f)
+            {
+                dst.Add(f);
+            }
+        }
+    }
+
+    private static Action<IDictionary, EffectParamSlotCache, Dictionary<string, object>?, GraphicsDevice>? GetTypedDeferredTexSupplier(Type dictType)
+    {
+        if (TypedDeferredTexSuppliers.TryGetValue(dictType, out var cached)) return cached;
+        Action<IDictionary, EffectParamSlotCache, Dictionary<string, object>?, GraphicsDevice>? built = null;
+        if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            Type[] args = dictType.GetGenericArguments();
+            MethodInfo m = typeof(LuminancePerfPatch)
+                .GetMethod(nameof(SupplyDeferredTexturesTyped), BindingFlags.Static | BindingFlags.NonPublic)!
+                .MakeGenericMethod(args[0], args[1]);
+            built = (Action<IDictionary, EffectParamSlotCache, Dictionary<string, object>?, GraphicsDevice>)Delegate.CreateDelegate(
+                typeof(Action<IDictionary, EffectParamSlotCache, Dictionary<string, object>?, GraphicsDevice>), m);
+        }
+        TypedDeferredTexSuppliers[dictType] = built;
+        return built;
+    }
+
+    private static void SupplyDeferredTexturesTyped<TKey, TValue>(
+        IDictionary raw, EffectParamSlotCache slots, Dictionary<string, object>? cache, GraphicsDevice gd)
+        where TKey : notnull
+    {
+        var dict = (Dictionary<TKey, TValue>)raw;
+        foreach (KeyValuePair<TKey, TValue> kv in dict)
+        {
+            SupplyDeferredTextureEntry(kv.Value, slots, cache, gd);
         }
     }
 }

@@ -285,6 +285,12 @@ internal static partial class LuminancePerfPatch
     private static Func<object?>? _getShaderMainTarget;
     private static Func<object?>? _getShaderAuxTarget;
     private static readonly List<object> ActiveFiltersScratch = new(8);
+    private static readonly Dictionary<Type, Func<IDictionary, Func<object, float>, bool>?> TypedFilterAnyActive = new();
+    private static readonly Dictionary<Type, Action<IDictionary, Func<object, float>, List<object>>?> TypedFilterCollectors = new();
+    private static readonly Dictionary<Type, Action<IDictionary, Func<object, bool>>?> TypedBlendParticleCompactors = new();
+    private static readonly Dictionary<Type, Action<IDictionary, List<(object Key, IList List)>, List<ArrayList>>?> TypedBlendParticleSnapshotters = new();
+    private static readonly Dictionary<Type, Action<IDictionary, List<object>>?> TypedDictValueCollectors = new();
+    private static readonly Dictionary<Type, Action<IDictionary, EffectParamSlotCache, Dictionary<string, object>?, GraphicsDevice>?> TypedDeferredTexSuppliers = new();
 
     // ---- MetaballManager / MetaballType state ----
     private static IList? _metaballTypesList;
@@ -369,6 +375,12 @@ internal static partial class LuminancePerfPatch
 
         if (filters.Count > 0)
         {
+            Func<IDictionary, Func<object, float>, bool>? typed = GetTypedFilterAnyActive(filters.GetType());
+            if (typed is not null)
+            {
+                return typed(filters, getOpacity);
+            }
+
             IDictionaryEnumerator e = filters.GetEnumerator();
             while (e.MoveNext())
             {
@@ -525,6 +537,12 @@ internal static partial class LuminancePerfPatch
         _getShaderMainTarget = null;
         _getShaderAuxTarget = null;
         ActiveFiltersScratch.Clear();
+        TypedFilterAnyActive.Clear();
+        TypedFilterCollectors.Clear();
+        TypedBlendParticleCompactors.Clear();
+        TypedBlendParticleSnapshotters.Clear();
+        TypedDictValueCollectors.Clear();
+        TypedDeferredTexSuppliers.Clear();
 
         _metaballTypesList = null;
         _getMetaballShouldRender = null;

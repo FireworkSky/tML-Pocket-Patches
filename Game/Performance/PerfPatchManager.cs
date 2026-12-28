@@ -128,7 +128,6 @@ public static class PerfPatchManager
 
     public static void Shutdown()
     {
-        PerfFixes.AssetMemoryPatch.BeforeModUnload();
         ClearModHooks();
         ClearPreLoadHooks();
         PerfFixes.AssetMemoryPatch.Shutdown();
@@ -164,7 +163,6 @@ public static class PerfPatchManager
     {
         OnGameThread(() =>
         {
-            PerfFixes.AssetMemoryPatch.BeforeModUnload();
             SetupContentFastPathPatch.ClearGlobalCaches();
             ClearModHooks();
             ClearPreLoadHooks();
@@ -228,6 +226,10 @@ public static class PerfPatchManager
             {
                 PerfFixes.AssetMemoryPatch.ApplyPostLoad(config);
             }
+            else
+            {
+                PerfFixes.AssetMemoryPatch.ReleaseHookMemory();
+            }
         });
         Console.WriteLine($"[MobilePerfSuite] ModContent.Load synced: {config.ToSummary()}.");
     }
@@ -261,7 +263,6 @@ public static class PerfPatchManager
     {
         OnGameThread(() =>
         {
-            PerfFixes.AssetMemoryPatch.BeforeModUnload();
             SetupContentFastPathPatch.ClearGlobalCaches();
             ClearModHooks();
             ClearPreLoadHooks();
@@ -294,6 +295,7 @@ public static class PerfPatchManager
             PerfFixes.ModPackFixesCoordinator.OnWorldUnload();
             NoxusBossPerfPatch.OnWorldUnload();
             EngineFastPathPatch.OnWorldUnload();
+            TileDrawBatchPatch.OnWorldUnload();
             SimulationAndWorldFastPathPatch.OnWorldUnload();
             GpuBandwidthFastPathPatch.OnWorldUnload();
 
@@ -329,6 +331,7 @@ public static class PerfPatchManager
     {
         if (HasStandalonePerformanceFixesMod())
         {
+            PerfFixes.AssetMemoryPatch.ReleaseHookMemory();
             Console.WriteLine("[MobilePerfSuite] Standalone PerformanceFixes mod detected; skipping duplicate built-in PerfFixes hooks.");
             return;
         }

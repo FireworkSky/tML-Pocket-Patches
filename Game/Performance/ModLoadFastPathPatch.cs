@@ -13,6 +13,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
+using MobileLauncher.Patches.Rendering;
 using MonoMod.RuntimeDetour;
 using ReLogic.Content;
 using Terraria;
@@ -647,7 +648,8 @@ internal static class ModLoadFastPathPatch
         int combatCount,
         bool inGameMenu,
         bool isModLoaderLoading,
-        bool isGamePaused)
+        bool isGamePaused,
+        bool allowInWorldThrottle = false)
     {
         if (isModLoaderLoading)
         {
@@ -659,52 +661,270 @@ internal static class ModLoadFastPathPatch
             return DeferredJitPace.Full;
         }
 
-        // #23: Never halt DeferredCombat (ModNPC/ModProjectile) forever when leaving the title menu;
-        // continue warming combat methods gently at Lowest thread priority so enemies/bosses/projectiles
-        // don't trigger 100-450ms synchronous main-thread JIT freezes in SP/MP.
-        return methodIndex < combatCount ? DeferredJitPace.Throttle : DeferredJitPace.Pause;
+        // Active unpaused gameplay pauses deferred JIT by default so CoreCLR JIT locks and
+        // background CPU bursts don't regress frame pacing; menu and pause screens warm at Full pace.
+        if (allowInWorldThrottle && methodIndex < combatCount)
+        {
+            return DeferredJitPace.Throttle;
+        }
+
+        return DeferredJitPace.Pause;
+    }
+
+    internal static int ResolveDeferredCombatWorkerCount(int processorCount) =>
+        processorCount >= 6 ? 3 : processorCount >= 4 ? 2 : 1;
+
+    internal static bool IsMissingModAssemblyException(Exception ex)
+    {
+        for (Exception? cur = ex; cur is not null; cur = cur.InnerException)
+        {
+            if (cur is FileNotFoundException or FileLoadException or TypeLoadException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal const double DeferredJitSettleSeconds = 2.0;
+    internal const double DeferredJitBusyFrameMs = 18.0;
+
+    internal static double ResolveBusyFrameThresholdMs(int targetFps)
+    {
+        if (targetFps <= 60)
+        {
+            return DeferredJitBusyFrameMs;
+        }
+
+        double budgetMs = 1000.0 / Math.Min(targetFps, 120);
+        return Math.Max(12.0, budgetMs * 1.45);
+    }
+
+    internal static int ComputeThrottleSleepMs(
+        int batchDone,
+        double recentFrameMs,
+        bool inWorldSettling,
+        double busyFrameMs = DeferredJitBusyFrameMs)
+    {
+        if (inWorldSettling || recentFrameMs > busyFrameMs)
+        {
+            return (batchDone & 3) == 0 ? 32 : 0;
+        }
+
+        return (batchDone & 7) == 0 ? 8 : 0;
+    }
+
+    private static bool WaitWhileDeferredJitPaused(
+        int methodIndex,
+        int combatCount,
+        bool allowInWorldThrottle,
+        ref int nextCombatIndex,
+        int stopWhenCombatIndexReached,
+        CancellationToken ct,
+        out DeferredJitPace pace)
+    {
+        while (true)
+        {
+            if (stopWhenCombatIndexReached > 0 &&
+                Volatile.Read(ref nextCombatIndex) >= stopWhenCombatIndexReached)
+            {
+                pace = DeferredJitPace.Pause;
+                return false;
+            }
+
+            // Pause during ModLoader load and world load so menu JIT workers don't contend with loading.
+            pace = ComputeDeferredJitPace(
+                methodIndex,
+                combatCount,
+                Main.gameMenu,
+                IsModLoaderLoading() || AdpfPatch.IsLoading,
+                Main.gamePaused,
+                allowInWorldThrottle);
+            if (pace != DeferredJitPace.Pause)
+            {
+                return !ct.IsCancellationRequested;
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            try
+            {
+                if (ct.WaitHandle.WaitOne(250))
+                {
+                    return false;
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
     }
 
     private static void StartDeferredJitTrickle(MethodBase[] methods, int combatCount)
     {
         CancelAndDrainDeferredJit();
+        if (methods.Length == 0)
+        {
+            return;
+        }
+
         var cts = new CancellationTokenSource();
         CancellationToken ct = cts.Token;
         _deferredJitCts = cts;
         int clampedCombatCount = Math.Clamp(combatCount, 0, methods.Length);
-        _deferredJitTask = Task.Factory.StartNew(() =>
+        int combatWorkers = clampedCombatCount >= 64
+            ? ResolveDeferredCombatWorkerCount(Environment.ProcessorCount)
+            : 1;
+        long startTs = Stopwatch.GetTimestamp();
+        int nextCombatIndex = 0;
+        int combatDone = 0;
+        int combatLogged = clampedCombatCount == 0 ? 1 : 0;
+        int remainingCombatWorkers = combatWorkers;
+        int remainingWorkers = combatWorkers;
+        var failedWeakRefTypeCounts = new ConcurrentDictionary<Type, int>();
+        const int SkipTypeAfterMissingAssemblyErrors = 2;
+
+        void TryPrepareDeferredMethod(MethodBase method)
         {
-            Thread current = Thread.CurrentThread;
-            ThreadPriority prev = current.Priority;
-            try { current.Priority = ThreadPriority.Lowest; } catch { }
-            long startTs = Stopwatch.GetTimestamp();
-            int done = 0;
-            bool loggedCombatDone = clampedCombatCount == 0;
+            Type? declType = method.DeclaringType;
+            if (declType is not null &&
+                failedWeakRefTypeCounts.TryGetValue(declType, out int errCount) &&
+                errCount >= SkipTypeAfterMissingAssemblyErrors)
+            {
+                return;
+            }
+
             try
             {
-                for (int i = 0; i < methods.Length; i++)
+                ForceJitMethodFast(method);
+            }
+            catch (Exception ex)
+            {
+                if (declType is not null && IsMissingModAssemblyException(ex))
                 {
-                    if (ct.IsCancellationRequested)
+                    failedWeakRefTypeCounts.AddOrUpdate(declType, 1, static (_, c) => c + 1);
+                }
+            }
+        }
+
+        Task[] workerTasks = new Task[combatWorkers];
+        for (int w = 0; w < combatWorkers; w++)
+        {
+            int workerId = w;
+            bool isPrimaryWorker = workerId == 0;
+            workerTasks[w] = Task.Factory.StartNew(() =>
+            {
+                Thread current = Thread.CurrentThread;
+                ThreadPriority prev = current.Priority;
+                ThreadPriority activePriority = ThreadPriority.BelowNormal;
+                try { current.Priority = activePriority; } catch { }
+                bool decrementedCombat = false;
+                long throttleEnteredTs = 0;
+                int throttledBatchDone = 0;
+                try
+                {
+                    if (clampedCombatCount > 0)
+                    {
+                        while (!ct.IsCancellationRequested)
+                        {
+                            if (!WaitWhileDeferredJitPaused(
+                                0,
+                                clampedCombatCount,
+                                allowInWorldThrottle: false,
+                                ref nextCombatIndex,
+                                stopWhenCombatIndexReached: isPrimaryWorker ? 0 : clampedCombatCount,
+                                ct,
+                                out DeferredJitPace pace))
+                            {
+                                if (!isPrimaryWorker && Volatile.Read(ref nextCombatIndex) >= clampedCombatCount)
+                                {
+                                    break;
+                                }
+                                return;
+                            }
+
+                            if (isPrimaryWorker)
+                            {
+                                ThreadPriority desiredPriority = pace == DeferredJitPace.Throttle
+                                    ? ThreadPriority.Lowest
+                                    : ThreadPriority.BelowNormal;
+                                if (desiredPriority != activePriority)
+                                {
+                                    activePriority = desiredPriority;
+                                    try { current.Priority = activePriority; } catch { }
+                                }
+                            }
+
+                            int i = Interlocked.Increment(ref nextCombatIndex) - 1;
+                            if (i >= clampedCombatCount)
+                            {
+                                break;
+                            }
+
+                            TryPrepareDeferredMethod(methods[i]);
+
+                            if (Interlocked.Increment(ref combatDone) >= clampedCombatCount &&
+                                Interlocked.Exchange(ref combatLogged, 1) == 0)
+                            {
+                                RecordPerfLine($"[MobilePerfLoad] Deferred combat JIT completed: {clampedCombatCount} combat methods in {ElapsedMs(startTs)} ms (workers={combatWorkers}).");
+                            }
+
+                            if (isPrimaryWorker && pace == DeferredJitPace.Throttle)
+                            {
+                                if (throttleEnteredTs == 0)
+                                {
+                                    throttleEnteredTs = Stopwatch.GetTimestamp();
+                                }
+
+                                throttledBatchDone++;
+                                bool inWorldSettling = ElapsedMs(throttleEnteredTs) < DeferredJitSettleSeconds * 1000.0;
+                                double busyFrameMs = ResolveBusyFrameThresholdMs(FrameRate.Patcher.ActiveTargetFps);
+                                int sleepMs = ComputeThrottleSleepMs(
+                                    throttledBatchDone,
+                                    Rendering.FrameStatistics.LastFrameMs,
+                                    inWorldSettling,
+                                    busyFrameMs);
+                                if (sleepMs > 0)
+                                {
+                                    try
+                                    {
+                                        if (ct.WaitHandle.WaitOne(sleepMs))
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    catch (ObjectDisposedException)
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            else if (isPrimaryWorker)
+                            {
+                                throttleEnteredTs = 0;
+                                throttledBatchDone = 0;
+                            }
+                        }
+                    }
+
+                    decrementedCombat = true;
+                    Interlocked.Decrement(ref remainingCombatWorkers);
+                    if (!isPrimaryWorker)
                     {
                         return;
                     }
 
-                    DeferredJitPace pace = ComputeDeferredJitPace(
-                        i,
-                        clampedCombatCount,
-                        Main.gameMenu,
-                        IsModLoaderLoading(),
-                        Main.gamePaused);
-                    while (pace == DeferredJitPace.Pause)
+                    // Wait for helper combat workers to finish their final chunk before starting cold methods.
+                    while (Volatile.Read(ref remainingCombatWorkers) > 0 && !ct.IsCancellationRequested)
                     {
-                        if (ct.IsCancellationRequested)
-                        {
-                            return;
-                        }
-
                         try
                         {
-                            if (ct.WaitHandle.WaitOne(400))
+                            if (ct.WaitHandle.WaitOne(20))
                             {
                                 return;
                             }
@@ -713,13 +933,6 @@ internal static class ModLoadFastPathPatch
                         {
                             return;
                         }
-
-                        pace = ComputeDeferredJitPace(
-                            i,
-                            clampedCombatCount,
-                            Main.gameMenu,
-                            IsModLoaderLoading(),
-                            Main.gamePaused);
                     }
 
                     if (ct.IsCancellationRequested)
@@ -727,48 +940,50 @@ internal static class ModLoadFastPathPatch
                         return;
                     }
 
-                    try
+                    try { current.Priority = ThreadPriority.Lowest; } catch { }
+                    int coldDone = 0;
+                    for (int i = clampedCombatCount; i < methods.Length; i++)
                     {
-                        ForceJitMethodFast(methods[i]);
-                    }
-                    catch
-                    {
-                        // Background trickle must never crash the game.
-                    }
-
-                    done++;
-                    if (!loggedCombatDone && done >= clampedCombatCount)
-                    {
-                        loggedCombatDone = true;
-                        RecordPerfLine($"[MobilePerfLoad] Deferred combat JIT completed: {clampedCombatCount} combat methods in {ElapsedMs(startTs)} ms.");
-                    }
-
-                    if (pace == DeferredJitPace.Throttle)
-                    {
-                        if ((done & 15) == 0)
+                        if (!WaitWhileDeferredJitPaused(
+                            i,
+                            clampedCombatCount,
+                            allowInWorldThrottle: false,
+                            ref nextCombatIndex,
+                            stopWhenCombatIndexReached: 0,
+                            ct,
+                            out _))
                         {
-                            Thread.Sleep(1);
+                            return;
                         }
-                        else if ((done & 3) == 0)
+
+                        TryPrepareDeferredMethod(methods[i]);
+                        coldDone++;
+                        if ((coldDone & 7) == 0)
                         {
                             Thread.Yield();
                         }
                     }
-                    else if ((done & 7) == 0)
-                    {
-                        Thread.Yield();
-                    }
-                }
 
-                RecordPerfLine($"[MobilePerfLoad] Deferred JIT completed: {done}/{methods.Length} methods (combat={clampedCombatCount}) in {ElapsedMs(startTs)} ms.");
-            }
-            finally
-            {
-                // Drop MethodBase[] references immediately so unloading mod AssemblyLoadContexts can be collected.
-                methods = Array.Empty<MethodBase>();
-                try { current.Priority = prev; } catch { }
-            }
-        }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                    RecordPerfLine($"[MobilePerfLoad] Deferred JIT completed: {clampedCombatCount + coldDone}/{methods.Length} methods (combat={clampedCombatCount}) in {ElapsedMs(startTs)} ms.");
+                }
+                finally
+                {
+                    if (!decrementedCombat)
+                    {
+                        Interlocked.Decrement(ref remainingCombatWorkers);
+                    }
+                    // Drop MethodBase[] and Type references once the last worker exits so unloading mod ALCs can collect.
+                    if (Interlocked.Decrement(ref remainingWorkers) == 0)
+                    {
+                        methods = Array.Empty<MethodBase>();
+                        failedWeakRefTypeCounts.Clear();
+                    }
+                    try { current.Priority = prev; } catch { }
+                }
+            }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+
+        _deferredJitTask = Task.WhenAll(workerTasks);
     }
 
     private static void CancelAndDrainDeferredJit()

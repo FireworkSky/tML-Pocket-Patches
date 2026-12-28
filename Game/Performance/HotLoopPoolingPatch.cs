@@ -76,6 +76,8 @@ public static class HotLoopPoolingPatch
     private static readonly Stopwatch TileDrawStopwatch = new();
     private static readonly Stopwatch WallDrawStopwatch = new();
     private static readonly Stopwatch DrawBlackStopwatch = new();
+    private static readonly Stopwatch DoDrawFrameStopwatch = new();
+    private static readonly Stopwatch DoDrawMapSectionStopwatch = new();
 
     private static long _uiTextureAvailableExpiresAt;
     private static bool _uiTextureAvailableCached;
@@ -192,6 +194,18 @@ public static class HotLoopPoolingPatch
                     ilOptimizations++;
                 }
 
+                GuardedHookResult doDrawSwResult = IlConflictGuard.TryInstallILHook(
+                    "HotLoopPooling.DoDrawStopwatches",
+                    PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime)),
+                    TryApplyDoDrawStopwatchPool,
+                    skipIfExternalILHook: true,
+                    config: endOfChainOrder);
+                if (doDrawSwResult.Hook is not null)
+                {
+                    created.Add(doDrawSwResult.Hook);
+                    ilOptimizations++;
+                }
+
                 created.Add(new Hook(
                     PerfPatchManager.Method(typeof(Main), "DrawFPS"),
                     (DrawFpsHook)OnDrawFPS,
@@ -278,6 +292,54 @@ public static class HotLoopPoolingPatch
     {
         DrawBlackStopwatch.Reset();
         return DrawBlackStopwatch;
+    }
+
+    internal static Stopwatch GetDoDrawFrameStopwatch()
+    {
+        DoDrawFrameStopwatch.Reset();
+        return DoDrawFrameStopwatch;
+    }
+
+    internal static Stopwatch GetDoDrawMapSectionStopwatch()
+    {
+        DoDrawMapSectionStopwatch.Reset();
+        return DoDrawMapSectionStopwatch;
+    }
+
+    internal static bool TryApplyDoDrawStopwatchPool(ILContext il)
+    {
+        // Only patch when Main.DoDraw has exactly the two vanilla Stopwatch allocations
+        // (frame timer + map-section timer) so mod-injected Stopwatches can never alias.
+        int totalMatches = 0;
+        for (int i = 0; i < il.Instrs.Count; i++)
+        {
+            if (il.Instrs[i].MatchNewobj(typeof(Stopwatch)))
+            {
+                totalMatches++;
+            }
+        }
+        if (totalMatches != 2)
+        {
+            return false;
+        }
+
+        MethodReference getFrame = il.Import(PerfPatchManager.Method(typeof(HotLoopPoolingPatch), nameof(GetDoDrawFrameStopwatch)));
+        MethodReference getMap = il.Import(PerfPatchManager.Method(typeof(HotLoopPoolingPatch), nameof(GetDoDrawMapSectionStopwatch)));
+        int replaced = 0;
+        var cursor = new ILCursor(il);
+        while (cursor.TryGotoNext(MoveType.Before, i => i.MatchNewobj(typeof(Stopwatch))))
+        {
+            cursor.Next!.OpCode = CecilOpCodes.Call;
+            cursor.Next.Operand = replaced == 0 ? getFrame : getMap;
+            replaced++;
+            cursor.Index++;
+            if (replaced >= 2)
+            {
+                break;
+            }
+        }
+
+        return replaced == 2;
     }
 
     internal static DepthStencilState GetDepthEnabledState() => DepthStencilState.Default;

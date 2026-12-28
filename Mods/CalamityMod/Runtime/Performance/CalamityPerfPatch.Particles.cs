@@ -186,12 +186,20 @@ internal static partial class CalamityPerfPatch
 
             try
             {
-                IDictionaryEnumerator enumerator = drawCollection.GetEnumerator();
-                while (enumerator.MoveNext())
+                Action<IDictionary, List<(BlendState Blend, IList List)>>? typed = GetTypedBlendSnapshotter(drawCollection.GetType());
+                if (typed is not null)
                 {
-                    if (enumerator.Key is BlendState blend && enumerator.Value is IList list && list.Count > 0)
+                    typed(drawCollection, dst);
+                }
+                else
+                {
+                    IDictionaryEnumerator enumerator = drawCollection.GetEnumerator();
+                    while (enumerator.MoveNext())
                     {
-                        dst.Add((blend, list));
+                        if (enumerator.Key is BlendState blend && enumerator.Value is IList list && list.Count > 0)
+                        {
+                            dst.Add((blend, list));
+                        }
                     }
                 }
             }
@@ -218,20 +226,28 @@ internal static partial class CalamityPerfPatch
 
             try
             {
-                IDictionaryEnumerator shaderEnum = shaderMap.GetEnumerator();
-                while (shaderEnum.MoveNext())
+                Action<IDictionary, List<(Effect Effect, BlendState Blend, IList List)>>? typed = GetTypedShaderSnapshotter(shaderMap.GetType());
+                if (typed is not null)
                 {
-                    if (shaderEnum.Key is not Effect effect || shaderEnum.Value is not IDictionary blendMap || blendMap.Count == 0)
+                    typed(shaderMap, dst);
+                }
+                else
+                {
+                    IDictionaryEnumerator shaderEnum = shaderMap.GetEnumerator();
+                    while (shaderEnum.MoveNext())
                     {
-                        continue;
-                    }
-
-                    IDictionaryEnumerator blendEnum = blendMap.GetEnumerator();
-                    while (blendEnum.MoveNext())
-                    {
-                        if (blendEnum.Key is BlendState blend && blendEnum.Value is IList list && list.Count > 0)
+                        if (shaderEnum.Key is not Effect effect || shaderEnum.Value is not IDictionary blendMap || blendMap.Count == 0)
                         {
-                            dst.Add((effect, blend, list));
+                            continue;
+                        }
+
+                        IDictionaryEnumerator blendEnum = blendMap.GetEnumerator();
+                        while (blendEnum.MoveNext())
+                        {
+                            if (blendEnum.Key is BlendState blend && blendEnum.Value is IList list && list.Count > 0)
+                            {
+                                dst.Add((effect, blend, list));
+                            }
                         }
                     }
                 }
@@ -244,6 +260,99 @@ internal static partial class CalamityPerfPatch
         }
 
         return dst.Count > 0;
+    }
+
+    private static Action<IDictionary, List<(BlendState Blend, IList List)>>? GetTypedBlendSnapshotter(Type dictType)
+    {
+        if (TypedBlendSnapshotters.TryGetValue(dictType, out var cached))
+        {
+            return cached;
+        }
+
+        Action<IDictionary, List<(BlendState Blend, IList List)>>? built = null;
+        if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            Type[] args = dictType.GetGenericArguments();
+            if (typeof(BlendState).IsAssignableFrom(args[0]) && typeof(IList).IsAssignableFrom(args[1]))
+            {
+                MethodInfo m = typeof(CalamityPerfPatch)
+                    .GetMethod(nameof(SnapshotBlendDictTyped), BindingFlags.Static | BindingFlags.NonPublic)!
+                    .MakeGenericMethod(args[0], args[1]);
+                built = (Action<IDictionary, List<(BlendState Blend, IList List)>>)Delegate.CreateDelegate(
+                    typeof(Action<IDictionary, List<(BlendState Blend, IList List)>>), m);
+            }
+        }
+
+        TypedBlendSnapshotters[dictType] = built;
+        return built;
+    }
+
+    private static void SnapshotBlendDictTyped<TKey, TValue>(IDictionary raw, List<(BlendState Blend, IList List)> dst)
+        where TKey : BlendState
+        where TValue : IList
+    {
+        var dict = (Dictionary<TKey, TValue>)raw;
+        foreach (KeyValuePair<TKey, TValue> kv in dict)
+        {
+            if (kv.Key is not null && kv.Value is not null && kv.Value.Count > 0)
+            {
+                dst.Add((kv.Key, kv.Value));
+            }
+        }
+    }
+
+    private static Action<IDictionary, List<(Effect Effect, BlendState Blend, IList List)>>? GetTypedShaderSnapshotter(Type dictType)
+    {
+        if (TypedShaderSnapshotters.TryGetValue(dictType, out var cached))
+        {
+            return cached;
+        }
+
+        Action<IDictionary, List<(Effect Effect, BlendState Blend, IList List)>>? built = null;
+        if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            Type[] outerArgs = dictType.GetGenericArguments();
+            if (typeof(Effect).IsAssignableFrom(outerArgs[0]) &&
+                outerArgs[1].IsGenericType &&
+                outerArgs[1].GetGenericTypeDefinition() == typeof(Dictionary<,>))
+            {
+                Type[] innerArgs = outerArgs[1].GetGenericArguments();
+                if (typeof(BlendState).IsAssignableFrom(innerArgs[0]) && typeof(IList).IsAssignableFrom(innerArgs[1]))
+                {
+                    MethodInfo m = typeof(CalamityPerfPatch)
+                        .GetMethod(nameof(SnapshotShaderDictTyped), BindingFlags.Static | BindingFlags.NonPublic)!
+                        .MakeGenericMethod(outerArgs[0], innerArgs[0], innerArgs[1]);
+                    built = (Action<IDictionary, List<(Effect Effect, BlendState Blend, IList List)>>)Delegate.CreateDelegate(
+                        typeof(Action<IDictionary, List<(Effect Effect, BlendState Blend, IList List)>>), m);
+                }
+            }
+        }
+
+        TypedShaderSnapshotters[dictType] = built;
+        return built;
+    }
+
+    private static void SnapshotShaderDictTyped<TEffect, TBlend, TList>(IDictionary raw, List<(Effect Effect, BlendState Blend, IList List)> dst)
+        where TEffect : Effect
+        where TBlend : BlendState
+        where TList : IList
+    {
+        var outer = (Dictionary<TEffect, Dictionary<TBlend, TList>>)raw;
+        foreach (KeyValuePair<TEffect, Dictionary<TBlend, TList>> shaderKv in outer)
+        {
+            if (shaderKv.Key is null || shaderKv.Value is null || shaderKv.Value.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (KeyValuePair<TBlend, TList> blendKv in shaderKv.Value)
+            {
+                if (blendKv.Key is not null && blendKv.Value is not null && blendKv.Value.Count > 0)
+                {
+                    dst.Add((shaderKv.Key, blendKv.Key, blendKv.Value));
+                }
+            }
+        }
     }
 
     private static void DrawParticleCollectionFast(IDictionary? drawCollection, int drawLayer, bool pixelated)
@@ -281,18 +390,20 @@ internal static partial class CalamityPerfPatch
             {
                 (BlendState blend, IList list) = snapshot[entryIdx];
                 int listCount = list.Count;
-                bool hasAnyAtLayer = false;
+                int firstMatch = 0;
+                object? firstParticle = null;
                 for (int i = 0; i < listCount && i < list.Count; i++)
                 {
                     object? p = list[i];
                     if (p is not null && getLayer(p) == drawLayer)
                     {
-                        hasAnyAtLayer = true;
+                        firstMatch = i;
+                        firstParticle = p;
                         break;
                     }
                 }
 
-                if (!hasAnyAtLayer)
+                if (firstParticle is null)
                 {
                     continue;
                 }
@@ -341,7 +452,12 @@ internal static partial class CalamityPerfPatch
                     Main.GameViewMatrix.TransformationMatrix);
                 try
                 {
-                    for (int i = 0; i < listCount && i < list.Count; i++)
+                    // Reuse the search only for this batch. A deferred pixelated drawer must rescan.
+                    if (firstMatch > 0 && (list.Count != listCount || !ReferenceEquals(list[firstMatch], firstParticle)))
+                    {
+                        firstMatch = 0;
+                    }
+                    for (int i = firstMatch; i < listCount && i < list.Count; i++)
                     {
                         object? p = list[i];
                         if (p is not null && getLayer(p) == drawLayer)
@@ -488,81 +604,79 @@ internal static partial class CalamityPerfPatch
             // Note: particle.Update() may enqueue into particlesToKill, so collect kill set after update loop.
             bool anyDeadByLifetime = false;
             DeadParticlesSet.Clear();
-            for (int i = 0; i < count && i < active.Count; i++)
+            try
             {
-                object? p = active[i];
-                if (p is null)
-                {
-                    anyDeadByLifetime = true;
-                    continue;
-                }
-
-                if (stepDead(p))
-                {
-                    DeadParticlesSet.Add(p);
-                    anyDeadByLifetime = true;
-                }
-            }
-
-            int killCount = toKill.Count;
-            bool hasKills = killCount > 0;
-            if (hasKills)
-            {
-                KillParticlesSet.Clear();
-                for (int i = 0; i < killCount && i < toKill.Count; i++)
-                {
-                    object? kp = toKill[i];
-                    if (kp is not null)
-                    {
-                        KillParticlesSet.Add(kp);
-                        DeadParticlesSet.Add(kp);
-                    }
-                }
-            }
-
-            if (anyDeadByLifetime || hasKills)
-            {
-                // O(N) compaction of activeParticles (may have grown if Update spawned particles).
-                int totalNow = active.Count;
-                int write = 0;
-                for (int i = 0; i < totalNow; i++)
+                for (int i = 0; i < count && i < active.Count; i++)
                 {
                     object? p = active[i];
-                    if (p is null || DeadParticlesSet.Contains(p))
+                    if (p is null)
                     {
+                        anyDeadByLifetime = true;
                         continue;
                     }
 
-                    if (write != i)
+                    if (stepDead(p))
                     {
-                        active[write] = p;
+                        DeadParticlesSet.Add(p);
+                        anyDeadByLifetime = true;
                     }
-
-                    write++;
                 }
 
-                for (int i = totalNow - 1; i >= write; i--)
+                int killCount = toKill.Count;
+                bool hasKills = killCount > 0;
+                if (hasKills)
                 {
-                    active.RemoveAt(i);
-                }
-
-                if (DeadParticlesSet.Count > 0)
-                {
-                    CompactBlendDict(_getParticlesToDraw?.Invoke(), DeadParticlesSet);
-                    CompactBlendDict(_getParticlesToDrawPixelated?.Invoke(), DeadParticlesSet);
-                    IDictionary? shaderDict = _getParticlesToDrawCustomShader?.Invoke();
-                    if (shaderDict is not null && shaderDict.Count > 0)
+                    for (int i = 0; i < killCount && i < toKill.Count; i++)
                     {
-                        IDictionaryEnumerator e = shaderDict.GetEnumerator();
-                        while (e.MoveNext())
+                        object? kp = toKill[i];
+                        if (kp is not null)
                         {
-                            CompactBlendDict(e.Value as IDictionary, DeadParticlesSet);
+                            DeadParticlesSet.Add(kp);
                         }
                     }
                 }
 
+                if (anyDeadByLifetime || hasKills)
+                {
+                    // O(N) compaction of activeParticles (may have grown if Update spawned particles).
+                    int totalNow = active.Count;
+                    int write = 0;
+                    for (int i = 0; i < totalNow; i++)
+                    {
+                        object? p = active[i];
+                        if (p is null || DeadParticlesSet.Contains(p))
+                        {
+                            continue;
+                        }
+
+                        if (write != i)
+                        {
+                            active[write] = p;
+                        }
+
+                        write++;
+                    }
+
+                    for (int i = totalNow - 1; i >= write; i--)
+                    {
+                        active.RemoveAt(i);
+                    }
+
+                    if (DeadParticlesSet.Count > 0)
+                    {
+                        CompactBlendDict(_getParticlesToDraw?.Invoke(), DeadParticlesSet);
+                        CompactBlendDict(_getParticlesToDrawPixelated?.Invoke(), DeadParticlesSet);
+                        IDictionary? shaderDict = _getParticlesToDrawCustomShader?.Invoke();
+                        if (shaderDict is not null && shaderDict.Count > 0)
+                        {
+                            CompactShaderDict(shaderDict, DeadParticlesSet);
+                        }
+                    }
+                }
+            }
+            finally
+            {
                 DeadParticlesSet.Clear();
-                KillParticlesSet.Clear();
             }
 
             if (toKill.Count > 0)
@@ -614,6 +728,58 @@ internal static partial class CalamityPerfPatch
         }
     }
 
+    private static void CompactShaderDict(IDictionary shaderDict, HashSet<object> deadSet)
+    {
+        Action<IDictionary, HashSet<object>>? typed = GetTypedShaderCompactor(shaderDict.GetType());
+        if (typed is not null)
+        {
+            typed(shaderDict, deadSet);
+            return;
+        }
+
+        IDictionaryEnumerator e = shaderDict.GetEnumerator();
+        while (e.MoveNext())
+        {
+            CompactBlendDict(e.Value as IDictionary, deadSet);
+        }
+    }
+
+    private static Action<IDictionary, HashSet<object>>? GetTypedShaderCompactor(Type dictType)
+    {
+        if (TypedShaderCompactors.TryGetValue(dictType, out var cached))
+        {
+            return cached;
+        }
+
+        Action<IDictionary, HashSet<object>>? built = null;
+        if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            Type[] args = dictType.GetGenericArguments();
+            if (typeof(IDictionary).IsAssignableFrom(args[1]))
+            {
+                MethodInfo m = typeof(CalamityPerfPatch)
+                    .GetMethod(nameof(CompactShaderDictTyped), BindingFlags.Static | BindingFlags.NonPublic)!
+                    .MakeGenericMethod(args[0], args[1]);
+                built = (Action<IDictionary, HashSet<object>>)Delegate.CreateDelegate(
+                    typeof(Action<IDictionary, HashSet<object>>), m);
+            }
+        }
+
+        TypedShaderCompactors[dictType] = built;
+        return built;
+    }
+
+    private static void CompactShaderDictTyped<TKey, TValue>(IDictionary raw, HashSet<object> deadSet)
+        where TKey : notnull
+        where TValue : IDictionary?
+    {
+        var dict = (Dictionary<TKey, TValue>)raw;
+        foreach (KeyValuePair<TKey, TValue> kv in dict)
+        {
+            CompactBlendDict(kv.Value, deadSet);
+        }
+    }
+
     private static void CompactBlendDict(IDictionary? dict, HashSet<object> deadSet)
     {
         if (dict is null || dict.Count == 0)
@@ -621,36 +787,84 @@ internal static partial class CalamityPerfPatch
             return;
         }
 
+        Action<IDictionary, HashSet<object>>? typed = GetTypedBlendCompactor(dict.GetType());
+        if (typed is not null)
+        {
+            typed(dict, deadSet);
+            return;
+        }
+
         IDictionaryEnumerator e = dict.GetEnumerator();
         while (e.MoveNext())
         {
-            if (e.Value is not IList list || list.Count == 0)
+            CompactParticleList(e.Value as IList, deadSet);
+        }
+    }
+
+    private static Action<IDictionary, HashSet<object>>? GetTypedBlendCompactor(Type dictType)
+    {
+        if (TypedBlendCompactors.TryGetValue(dictType, out var cached))
+        {
+            return cached;
+        }
+
+        Action<IDictionary, HashSet<object>>? built = null;
+        if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            Type[] args = dictType.GetGenericArguments();
+            if (typeof(IList).IsAssignableFrom(args[1]))
+            {
+                MethodInfo m = typeof(CalamityPerfPatch)
+                    .GetMethod(nameof(CompactBlendDictTyped), BindingFlags.Static | BindingFlags.NonPublic)!
+                    .MakeGenericMethod(args[0], args[1]);
+                built = (Action<IDictionary, HashSet<object>>)Delegate.CreateDelegate(
+                    typeof(Action<IDictionary, HashSet<object>>), m);
+            }
+        }
+
+        TypedBlendCompactors[dictType] = built;
+        return built;
+    }
+
+    private static void CompactBlendDictTyped<TKey, TValue>(IDictionary raw, HashSet<object> deadSet)
+        where TKey : notnull
+        where TValue : IList?
+    {
+        var dict = (Dictionary<TKey, TValue>)raw;
+        foreach (KeyValuePair<TKey, TValue> kv in dict)
+        {
+            CompactParticleList(kv.Value, deadSet);
+        }
+    }
+
+    private static void CompactParticleList(IList? list, HashSet<object> deadSet)
+    {
+        if (list is null || list.Count == 0)
+        {
+            return;
+        }
+
+        int count = list.Count;
+        int write = 0;
+        for (int i = 0; i < count; i++)
+        {
+            object? p = list[i];
+            if (p is null || deadSet.Contains(p))
             {
                 continue;
             }
 
-            int count = list.Count;
-            int write = 0;
-            for (int i = 0; i < count; i++)
+            if (write != i)
             {
-                object? p = list[i];
-                if (p is null || deadSet.Contains(p))
-                {
-                    continue;
-                }
-
-                if (write != i)
-                {
-                    list[write] = p;
-                }
-
-                write++;
+                list[write] = p;
             }
 
-            for (int i = count - 1; i >= write; i--)
-            {
-                list.RemoveAt(i);
-            }
+            write++;
+        }
+
+        for (int i = count - 1; i >= write; i--)
+        {
+            list.RemoveAt(i);
         }
     }
 }

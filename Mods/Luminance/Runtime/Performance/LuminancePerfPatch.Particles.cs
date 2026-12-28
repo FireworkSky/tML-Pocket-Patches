@@ -177,28 +177,16 @@ internal static partial class LuminancePerfPatch
         if (anyNonManualDead && _drawCollectionsByBlend is not null)
         {
             Func<object, bool> isDead = _isParticleDead!;
-            foreach (DictionaryEntry entry in _drawCollectionsByBlend)
+            Action<IDictionary, Func<object, bool>>? typed = GetTypedBlendParticleCompactor(_drawCollectionsByBlend.GetType());
+            if (typed is not null)
             {
-                if (entry.Value is not IList list || list.Count == 0)
+                typed(_drawCollectionsByBlend, isDead);
+            }
+            else
+            {
+                foreach (DictionaryEntry entry in _drawCollectionsByBlend)
                 {
-                    continue;
-                }
-
-                int ln = list.Count;
-                int lw = 0;
-                for (int i = 0; i < ln; i++)
-                {
-                    object p = list[i]!;
-                    if (!isDead(p))
-                    {
-                        if (lw != i) list[lw] = p;
-                        lw++;
-                    }
-                }
-
-                for (int i = ln - 1; i >= lw; i--)
-                {
-                    list.RemoveAt(i);
+                    CompactLuminanceParticleList(entry.Value as IList, isDead);
                 }
             }
         }
@@ -224,14 +212,22 @@ internal static partial class LuminancePerfPatch
             {
                 try
                 {
-                    foreach (DictionaryEntry entry in byBlend)
+                    Action<IDictionary, List<(object Key, IList List)>, List<ArrayList>>? typed = GetTypedBlendParticleSnapshotter(byBlend.GetType());
+                    if (typed is not null)
                     {
-                        if (entry.Key is not null && entry.Value is IList list && list.Count > 0)
+                        typed(byBlend, ParticleDrawSnapshot, ParticleBuffers);
+                    }
+                    else
+                    {
+                        foreach (DictionaryEntry entry in byBlend)
                         {
-                            int slot = ParticleDrawSnapshot.Count;
-                            if (slot == ParticleBuffers.Count) ParticleBuffers.Add(new ArrayList(list.Count));
-                            CopyParticleBucket(list, ParticleBuffers[slot]);
-                            ParticleDrawSnapshot.Add((entry.Key, ParticleBuffers[slot]));
+                            if (entry.Key is not null && entry.Value is IList list && list.Count > 0)
+                            {
+                                int slot = ParticleDrawSnapshot.Count;
+                                if (slot == ParticleBuffers.Count) ParticleBuffers.Add(new ArrayList(list.Count));
+                                CopyParticleBucket(list, ParticleBuffers[slot]);
+                                ParticleDrawSnapshot.Add((entry.Key, ParticleBuffers[slot]));
+                            }
                         }
                     }
                 }
@@ -243,9 +239,17 @@ internal static partial class LuminancePerfPatch
 
             if (_manualRenderers is not null)
             {
-                foreach (DictionaryEntry entry in _manualRenderers)
+                Action<IDictionary, List<object>>? typed = GetTypedDictValueCollector(_manualRenderers.GetType());
+                if (typed is not null)
                 {
-                    if (entry.Value is not null) ManualRendererSnapshot.Add(entry.Value);
+                    typed(_manualRenderers, ManualRendererSnapshot);
+                }
+                else
+                {
+                    foreach (DictionaryEntry entry in _manualRenderers)
+                    {
+                        if (entry.Value is not null) ManualRendererSnapshot.Add(entry.Value);
+                    }
                 }
             }
         }
@@ -426,5 +430,129 @@ internal static partial class LuminancePerfPatch
         }
 
         return orig(self);
+    }
+
+    private static void CompactLuminanceParticleList(IList? list, Func<object, bool> isDead)
+    {
+        if (list is null || list.Count == 0)
+        {
+            return;
+        }
+
+        int ln = list.Count;
+        int lw = 0;
+        for (int i = 0; i < ln; i++)
+        {
+            object p = list[i]!;
+            if (!isDead(p))
+            {
+                if (lw != i) list[lw] = p;
+                lw++;
+            }
+        }
+
+        for (int i = ln - 1; i >= lw; i--)
+        {
+            list.RemoveAt(i);
+        }
+    }
+
+    private static Action<IDictionary, Func<object, bool>>? GetTypedBlendParticleCompactor(Type dictType)
+    {
+        if (TypedBlendParticleCompactors.TryGetValue(dictType, out var cached)) return cached;
+        Action<IDictionary, Func<object, bool>>? built = null;
+        if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            Type[] args = dictType.GetGenericArguments();
+            if (typeof(IList).IsAssignableFrom(args[1]))
+            {
+                MethodInfo m = typeof(LuminancePerfPatch)
+                    .GetMethod(nameof(CompactBlendParticlesTyped), BindingFlags.Static | BindingFlags.NonPublic)!
+                    .MakeGenericMethod(args[0], args[1]);
+                built = (Action<IDictionary, Func<object, bool>>)Delegate.CreateDelegate(
+                    typeof(Action<IDictionary, Func<object, bool>>), m);
+            }
+        }
+        TypedBlendParticleCompactors[dictType] = built;
+        return built;
+    }
+
+    private static void CompactBlendParticlesTyped<TKey, TValue>(IDictionary raw, Func<object, bool> isDead)
+        where TKey : notnull
+        where TValue : IList?
+    {
+        var dict = (Dictionary<TKey, TValue>)raw;
+        foreach (KeyValuePair<TKey, TValue> kv in dict)
+        {
+            CompactLuminanceParticleList(kv.Value, isDead);
+        }
+    }
+
+    private static Action<IDictionary, List<(object Key, IList List)>, List<ArrayList>>? GetTypedBlendParticleSnapshotter(Type dictType)
+    {
+        if (TypedBlendParticleSnapshotters.TryGetValue(dictType, out var cached)) return cached;
+        Action<IDictionary, List<(object Key, IList List)>, List<ArrayList>>? built = null;
+        if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            Type[] args = dictType.GetGenericArguments();
+            if (typeof(IList).IsAssignableFrom(args[1]))
+            {
+                MethodInfo m = typeof(LuminancePerfPatch)
+                    .GetMethod(nameof(SnapshotBlendParticlesTyped), BindingFlags.Static | BindingFlags.NonPublic)!
+                    .MakeGenericMethod(args[0], args[1]);
+                built = (Action<IDictionary, List<(object Key, IList List)>, List<ArrayList>>)Delegate.CreateDelegate(
+                    typeof(Action<IDictionary, List<(object Key, IList List)>, List<ArrayList>>), m);
+            }
+        }
+        TypedBlendParticleSnapshotters[dictType] = built;
+        return built;
+    }
+
+    private static void SnapshotBlendParticlesTyped<TKey, TValue>(
+        IDictionary raw, List<(object Key, IList List)> dst, List<ArrayList> buffers)
+        where TKey : notnull
+        where TValue : IList?
+    {
+        var dict = (Dictionary<TKey, TValue>)raw;
+        foreach (KeyValuePair<TKey, TValue> kv in dict)
+        {
+            if (kv.Key is not null && kv.Value is IList list && list.Count > 0)
+            {
+                int slot = dst.Count;
+                if (slot == buffers.Count) buffers.Add(new ArrayList(list.Count));
+                CopyParticleBucket(list, buffers[slot]);
+                dst.Add((kv.Key, buffers[slot]));
+            }
+        }
+    }
+
+    private static Action<IDictionary, List<object>>? GetTypedDictValueCollector(Type dictType)
+    {
+        if (TypedDictValueCollectors.TryGetValue(dictType, out var cached)) return cached;
+        Action<IDictionary, List<object>>? built = null;
+        if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            Type[] args = dictType.GetGenericArguments();
+            MethodInfo m = typeof(LuminancePerfPatch)
+                .GetMethod(nameof(CollectDictValuesTyped), BindingFlags.Static | BindingFlags.NonPublic)!
+                .MakeGenericMethod(args[0], args[1]);
+            built = (Action<IDictionary, List<object>>)Delegate.CreateDelegate(
+                typeof(Action<IDictionary, List<object>>), m);
+        }
+        TypedDictValueCollectors[dictType] = built;
+        return built;
+    }
+
+    private static void CollectDictValuesTyped<TKey, TValue>(IDictionary raw, List<object> dst)
+        where TKey : notnull
+    {
+        var dict = (Dictionary<TKey, TValue>)raw;
+        foreach (KeyValuePair<TKey, TValue> kv in dict)
+        {
+            if (kv.Value is object value)
+            {
+                dst.Add(value);
+            }
+        }
     }
 }

@@ -80,6 +80,7 @@ internal static class GcTuningPatch
     private static uint _lastPressureCheckGameTick;
     private static bool _hasPressureCheckGameTick;
     private static long _lastTrimCollectTickMs;
+    private static long _lastCriticalTrimCollectTickMs;
     private static uint _pressureCheckTicks;
 
     internal static bool IsInitialized
@@ -120,7 +121,9 @@ internal static class GcTuningPatch
 
             bool allowSustainedLowLatency = !GCSettings.IsServerGC && ShouldUseSustainedLowLatency(
                 Environment.GetEnvironmentVariable("TML_PERFORMANCE_PROFILE"),
-                Environment.GetEnvironmentVariable("DOTNET_GCConserveMemory"));
+                Environment.GetEnvironmentVariable("DOTNET_GCConserveMemory"),
+                Environment.Is64BitProcess,
+                GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
 
             lock (SyncLock)
             {
@@ -438,8 +441,31 @@ internal static class GcTuningPatch
         }
     }
 
-    internal static bool ShouldUseSustainedLowLatency(string? performanceProfile, string? conserveMemoryEnv)
+    internal const long LowRamHeapLimitThresholdBytes = 1280L * 1024L * 1024L;
+
+    internal static bool ShouldUseSustainedLowLatency(string? performanceProfile, string? conserveMemoryEnv) =>
+        ShouldUseSustainedLowLatency(
+            performanceProfile,
+            conserveMemoryEnv,
+            Environment.Is64BitProcess,
+            GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+
+    internal static bool ShouldUseSustainedLowLatency(
+        string? performanceProfile,
+        string? conserveMemoryEnv,
+        bool is64BitProcess,
+        long totalAvailableMemoryBytes)
     {
+        if (!is64BitProcess)
+        {
+            return false;
+        }
+        // CoreCLR reports DOTNET_GCHeapHardLimit here (~1 GiB on <=4 GiB phones, ~3.6 GiB on 6 GiB phones).
+        // Disable SustainedLowLatency only at <=1280 MiB so 6 GiB Recommended/High tiers keep low-latency GC.
+        if (totalAvailableMemoryBytes > 0 && totalAvailableMemoryBytes <= LowRamHeapLimitThresholdBytes)
+        {
+            return false;
+        }
         if (string.Equals(performanceProfile, "power-saving", StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -544,6 +570,31 @@ internal static class GcTuningPatch
     internal static bool ShouldCompactOnAndroidMemoryTrim(MemoryTrimAction action, bool safeToCompact) =>
         action == MemoryTrimAction.TrimCritical || safeToCompact;
 
+    internal static bool ShouldRunAndroidMemoryTrimCollect(
+        MemoryTrimAction action,
+        long nowMs,
+        ref long lastTrimTickMs,
+        ref long lastCriticalTrimTickMs)
+    {
+        if (action == MemoryTrimAction.TrimCritical)
+        {
+            if (lastCriticalTrimTickMs != 0 && nowMs - lastCriticalTrimTickMs < TrimMemoryCooldownMs)
+            {
+                return false;
+            }
+            lastCriticalTrimTickMs = nowMs;
+            lastTrimTickMs = nowMs;
+            return true;
+        }
+
+        if (lastTrimTickMs != 0 && nowMs - lastTrimTickMs < TrimMemoryCooldownMs)
+        {
+            return false;
+        }
+        lastTrimTickMs = nowMs;
+        return true;
+    }
+
     internal static void PollAndroidMemoryTrim()
     {
         IAndroidBridge? bridge = _bridge;
@@ -562,11 +613,10 @@ internal static class GcTuningPatch
         }
 
         long now = Environment.TickCount64;
-        if (_lastTrimCollectTickMs != 0 && now - _lastTrimCollectTickMs < TrimMemoryCooldownMs)
+        if (!ShouldRunAndroidMemoryTrimCollect(action, now, ref _lastTrimCollectTickMs, ref _lastCriticalTrimCollectTickMs))
         {
             return;
         }
-        _lastTrimCollectTickMs = now;
 
         long beforeMiB = GC.GetTotalMemory(false) / (1024L * 1024L);
         bool trimmedPools = ShouldTrimPoolsForAndroidMemoryTrim(trimLevel);

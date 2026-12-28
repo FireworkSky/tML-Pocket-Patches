@@ -1645,6 +1645,8 @@ internal static class ShaderWarmupPatch
 
     internal const uint ExpectedVulkanCacheMagic = 0x43504B56u; // "VKPC"
     internal const uint MinVulkanCacheFormatVersion = 2u;
+    internal const int VulkanPipelineCacheHeaderBytes = 48;
+    internal const int VulkanPipelineCacheMaxBytes = 32 * 1024 * 1024;
 
     internal static long ComputeMinWarmVulkanCacheBytes(int loadedModCount)
     {
@@ -1663,22 +1665,83 @@ internal static class ShaderWarmupPatch
         return 256L * 1024L;
     }
 
+    [DllImport("SDL3", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint SDL_GetGlobalProperties();
+
+    [DllImport("SDL3", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr SDL_GetStringProperty(
+        uint props,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string name,
+        IntPtr defaultValue);
+
+    private static string? TryReadNativeVulkanPipelineCacheLoadedPath()
+    {
+        try
+        {
+            uint props = SDL_GetGlobalProperties();
+            if (props != 0)
+            {
+                IntPtr ptr = SDL_GetStringProperty(props, "tml.gpu.vulkan.pipeline_cache_loaded_path", IntPtr.Zero);
+                if (ptr != IntPtr.Zero)
+                {
+                    return Marshal.PtrToStringUTF8(ptr);
+                }
+            }
+        }
+        catch
+        {
+            // Non-SDL3 host or desktop test runner: fall back to environment variable.
+        }
+
+        return Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE_LOADED_PATH");
+    }
+
     private static bool HasWarmVulkanPipelineCache()
     {
         int loadedMods = Math.Max(0, (ModLoader.Mods?.Length ?? 0) - 1);
         long minWarmCacheBytes = ComputeMinWarmVulkanCacheBytes(loadedMods);
+        return HasWarmVulkanPipelineCache(
+            TryReadNativeVulkanPipelineCacheLoadedPath(),
+            Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE"),
+            Environment.GetEnvironmentVariable("TML_ANDROID_CACHE"),
+            minWarmCacheBytes);
+    }
+
+    internal static bool HasWarmVulkanPipelineCache(
+        string? nativeLoadedPath,
+        string? explicitPath,
+        string? cacheDir,
+        long minWarmCacheBytes)
+    {
         try
         {
-            string? explicitPath = Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE");
+            // SDL3 exports TML_VULKAN_PIPELINE_CACHE_LOADED_PATH after vkCreatePipelineCache:
+            // non-empty = exact path validated (including SDL_crc32) and accepted by the active Vulkan driver;
+            // empty string "" = driver had no cache or rejected it (must re-warm).
+            if (nativeLoadedPath is not null)
+            {
+                if (nativeLoadedPath.Length == 0)
+                {
+                    return false;
+                }
+                return IsWarmVulkanCacheFile(
+                    nativeLoadedPath,
+                    minWarmCacheBytes,
+                    ExpectedVulkanCacheMagic,
+                    MinVulkanCacheFormatVersion,
+                    verifyPayloadCrc: false);
+            }
+
             if (!string.IsNullOrEmpty(explicitPath))
             {
                 return IsWarmVulkanCacheFile(explicitPath, minWarmCacheBytes, ExpectedVulkanCacheMagic, MinVulkanCacheFormatVersion);
             }
-            string? cacheDir = Environment.GetEnvironmentVariable("TML_ANDROID_CACHE");
+
             if (string.IsNullOrEmpty(cacheDir) || !Directory.Exists(cacheDir))
             {
                 return false;
             }
+
             foreach (string file in Directory.EnumerateFiles(cacheDir, "vk_pipeline_*.bin"))
             {
                 if (IsWarmVulkanCacheFile(file, minWarmCacheBytes, ExpectedVulkanCacheMagic, MinVulkanCacheFormatVersion))
@@ -1694,22 +1757,69 @@ internal static class ShaderWarmupPatch
         return false;
     }
 
-    internal static bool IsWarmVulkanCacheFile(string path, long minBytes, uint expectedMagic, uint minVersion)
+    internal static bool IsWarmVulkanCacheFile(
+        string path,
+        long minBytes,
+        uint expectedMagic,
+        uint minVersion,
+        bool verifyPayloadCrc = true)
     {
         var info = new FileInfo(path);
-        if (!info.Exists || info.Length < minBytes)
+        if (!info.Exists || info.Length < minBytes || info.Length < VulkanPipelineCacheHeaderBytes + 32 ||
+            info.Length > VulkanPipelineCacheHeaderBytes + VulkanPipelineCacheMaxBytes)
         {
             return false;
         }
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        Span<byte> header = stackalloc byte[8];
-        if (fs.Read(header) < 8)
+        byte[] header = new byte[VulkanPipelineCacheHeaderBytes];
+        try
+        {
+            fs.ReadExactly(header);
+        }
+        catch (EndOfStreamException)
         {
             return false;
         }
-        uint magic = BitConverter.ToUInt32(header.Slice(0, 4));
-        uint version = BitConverter.ToUInt32(header.Slice(4, 4));
-        return magic == expectedMagic && version >= minVersion;
+        uint magic = BitConverter.ToUInt32(header, 0);
+        uint version = BitConverter.ToUInt32(header, 4);
+        if (magic != expectedMagic || version != minVersion)
+        {
+            return false;
+        }
+        long payloadLength = info.Length - VulkanPipelineCacheHeaderBytes;
+        uint declaredLength = BitConverter.ToUInt32(header, 40);
+        if (declaredLength != payloadLength || declaredLength < 32 || declaredLength > VulkanPipelineCacheMaxBytes)
+        {
+            return false;
+        }
+        if (!verifyPayloadCrc)
+        {
+            return true;
+        }
+        byte[] payload = new byte[declaredLength];
+        try
+        {
+            fs.ReadExactly(payload);
+        }
+        catch (EndOfStreamException)
+        {
+            return false;
+        }
+        return ComputeVulkanCacheCrc32(payload) == BitConverter.ToUInt32(header, 44);
+    }
+
+    internal static uint ComputeVulkanCacheCrc32(ReadOnlySpan<byte> data)
+    {
+        // Matches SDL_crc32(0, data, len) / standard IEEE 802.3 CRC-32 ("123456789" -> 0xCBF43926).
+        uint crc = 0;
+        for (int i = 0; i < data.Length; i++)
+        {
+            uint r = (uint)((byte)crc ^ data[i]);
+            for (int bit = 0; bit < 8; bit++)
+                r = ((r & 1) != 0 ? 0u : 0xEDB88320u) ^ (r >> 1);
+            crc = (r ^ 0xFF000000u) ^ (crc >> 8);
+        }
+        return crc;
     }
 
     private static bool StampMatches(string path, string expected)

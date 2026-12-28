@@ -135,6 +135,7 @@ public partial class MobileInventorySystem
 		FieldInfo Element(string type, string field) => Find(souls?.GetType(ns + type), field);
 		// Mutant 3.4 hosts the wrench and tabs. Returnal keeps the mode badge in its own state.
 		var button = mutant?.GetType(shared + "CombinedUIButton");
+		BindFargoReforge(mutant);
 		combinedPanel = Find(mutant?.GetType(shared + "CombinedUI"), "BackPanel");
 		statPanel = Find(mutant?.GetType(shared + "StatSheet.StatSheetUI"), "BackPanel");
 		potionPanel = Find(mutant?.GetType(shared + "PotionBag.PotionBagUI"), "BackPanel");
@@ -163,11 +164,13 @@ public partial class MobileInventorySystem
 		skillBackPanel = Element("ActiveSkills.ActiveSkillUI", "BackPanel");
 		var dragField = mutant?.GetType(shared + "UIDragablePanel")?.GetField("dragging", BindingFlags.Instance | BindingFlags.Public);
 		dragableDragging = dragField?.FieldType == typeof(bool) && !dragField.IsInitOnly ? dragField : null;
-		return modeField != null || wrenchField != null || togglePanel != null || skillPanel != null || difficultyPanel != null;
+		return modeField != null || wrenchField != null || togglePanel != null || skillPanel != null || difficultyPanel != null
+			|| fargoReforgePanel != null;
 	}
 
 	private void UnloadFargoLayout()
 	{
+		BindFargoReforge(null);
 		if (!fargoLayoutHooked) return;
 		On_UserInterface.Update -= UpdateFargoPlacement;
 		On_UserInterface.Draw -= DrawFargoPlacement;
@@ -251,6 +254,7 @@ public partial class MobileInventorySystem
 		var state = ui.CurrentState;
 		if (state == null) return false;
 		var type = state.GetType();
+		if (type == fargoReforgePanel?.DeclaringType) return PlaceFargoReforge(ui, state);
 		bool buttons = type == modeField?.DeclaringType || type == wrenchField?.DeclaringType;
 		FieldInfo panelField = type == difficultyPanel?.DeclaringType ? difficultyPanel : type == togglePanel?.DeclaringType ? togglePanel
 			: type == skillPanel?.DeclaringType ? skillPanel : type == combinedPanel?.DeclaringType ? combinedPanel

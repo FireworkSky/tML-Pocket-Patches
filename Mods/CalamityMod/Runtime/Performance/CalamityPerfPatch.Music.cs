@@ -2,11 +2,19 @@ using System.Reflection;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using MonoMod.Cil;
+using Terraria.ModLoader;
 
 namespace MobileLauncher.Patches.Performance;
 
 internal static partial class CalamityPerfPatch
 {
+    internal static IDisposable? InstallMusicEventWait()
+    {
+        if (Terraria.Main.dedServ || !ModLoader.TryGetMod("CalamityMod", out var mod) || mod?.Code is null)
+            return null;
+        return TryInstallMusicEventWait(mod.Code);
+    }
+
     internal static IDisposable? TryInstallMusicEventWait(Assembly assembly)
     {
         try

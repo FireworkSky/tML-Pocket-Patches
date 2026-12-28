@@ -74,6 +74,7 @@ internal static class Program
         TestNativeRenderKernelsOptInAndGcTransition();
         TestWorldAndRenderTargetOptimizations();
         TestBetaV4PortedOptimizationsAndV1();
+        TestCalamityMusicEventWait();
         TestCalamityParticleSnapshotConcurrentClear();
         TestParticleAndDrawGuards();
         TestPatchCallSites();
@@ -1168,6 +1169,68 @@ internal static class Program
             "RenderBlack nested-unbind IL patch must match tModLoader Main.RenderBlack.");
     }
 
+    private static class MusicEventFixture
+    {
+        public static object? CurrentEvent { get; set; }
+        public static Thread? EventTrackerThread { get; set; }
+    }
+
+    private static void TestCalamityMusicEventWait()
+    {
+        Assert(CalamityPerfPatch.TryInstallMusicEventWait(typeof(Program).Assembly) is null,
+            "No watcher should be installed when Calamity is absent.");
+        foreach (var enabled in new[] { new HashSet<string>(), new HashSet<string> { "mobile-perf" } })
+        {
+            var session = new List<IDisposable>();
+            ModTargets.TargetedPatches.Attach(session, enabled);
+            using var owner = session.SingleOrDefault();
+            Assert(owner is ModTargets.TargetedPatches,
+                "The mod lifecycle must run with and without optional performance patches.");
+        }
+
+        // Model the entry jump, pause shortcut and fallthrough without starting a game or a worker.
+        using var copy = new MonoMod.Utils.DynamicMethodDefinition("WatchMusicEvent", typeof(void), Type.EmptyTypes);
+        using var context = new ILContext(copy.Definition);
+        context.Invoke(il =>
+        {
+            var cursor = new ILCursor(il);
+            var condition = cursor.DefineLabel();
+            var body = cursor.DefineLabel();
+            cursor.Emit(OpCodes.Br, condition);
+            cursor.MarkLabel(body);
+            cursor.Emit(OpCodes.Ldsfld, typeof(Terraria.Main).GetField(nameof(Terraria.Main.instance))!);
+            cursor.Emit(OpCodes.Callvirt, typeof(Game).GetProperty(nameof(Game.IsActive))!.GetMethod!);
+            cursor.Emit(OpCodes.Brfalse_S, condition);
+            cursor.Emit(OpCodes.Nop);
+            cursor.MarkLabel(condition);
+            cursor.Emit(OpCodes.Call, typeof(MusicEventFixture).GetProperty(nameof(MusicEventFixture.CurrentEvent))!.GetMethod!);
+            cursor.Emit(OpCodes.Brtrue, body);
+            cursor.Emit(OpCodes.Ldnull);
+            cursor.Emit(OpCodes.Call, typeof(MusicEventFixture).GetProperty(nameof(MusicEventFixture.EventTrackerThread))!.SetMethod!);
+            cursor.Emit(OpCodes.Ret);
+
+            var read = condition.Target!;
+            var loop = read.Next;
+            var fallthrough = read.Previous;
+            var rechecks = il.Instrs.Where(i => i.Operand is ILLabel label && label.Target == read).ToArray();
+            loop.OpCode = OpCodes.Brfalse;
+            var unsupported = il.Instrs.Select(i => (i.OpCode, i.Operand)).ToArray();
+            Assert(!CalamityPerfPatch.TryPaceMusicEvent(il) &&
+                unsupported.SequenceEqual(il.Instrs.Select(i => (i.OpCode, i.Operand))) && condition.Target == read,
+                "A watcher with an unknown loop condition must be left intact.");
+            loop.OpCode = OpCodes.Brtrue;
+            var original = il.Instrs.ToArray();
+            Assert(CalamityPerfPatch.TryPaceMusicEvent(il), "The interlude focus loop should be paced.");
+            var wait = read.Previous;
+            Assert(wait.MatchCall(typeof(Thread), nameof(Thread.Sleep)) && wait.Previous.MatchLdcI4(16) &&
+                rechecks.Length == 2 && rechecks.All(i => i.Operand is ILLabel label && label.Target == wait.Previous) &&
+                fallthrough.Next == wait.Previous, "Every event recheck must pass through Sleep(16).");
+            Assert(!CalamityPerfPatch.TryPaceMusicEvent(il) && il.Instrs.Count == original.Length + 2 &&
+                original.SequenceEqual(il.Instrs.Where(i => i != wait && i != wait.Previous)),
+                "Reapplying the patch must preserve the original loop and worker cleanup with one wait.");
+        });
+    }
+
     private static void TestCalamityParticleSnapshotConcurrentClear()
     {
         var blendDict = new Dictionary<BlendState, List<object>>
@@ -1309,12 +1372,16 @@ internal static class Program
         // Inspect the compiled hooks without creating a GPU context on the test host.
         static string[] Calls(Type owner, string name, Type? receiver = null)
         {
-            var method = owner.GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+            var method = owner.GetMethod(name, BindingFlags.Static | BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
             using var body = new MonoMod.Utils.DynamicMethodDefinition(method);
             return body.Definition.Body.Instructions.Select(i => i.Operand).OfType<Mono.Cecil.MethodReference>()
                 .Where(m => receiver is null || m.DeclaringType.FullName == receiver.FullName).Select(m => m.Name).ToArray();
         }
 
+        var calamity = typeof(CalamityPerfPatch);
+        Assert(Calls(typeof(ModTargets.TargetedPatches), "Load", calamity).Count(n => n == nameof(CalamityPerfPatch.InstallMusicEventWait)) == 1 &&
+            !Calls(calamity, "Install", calamity).Any(n => n.Contains("MusicEventWait")),
+            "Only the client mod lifecycle should own the Calamity music watcher.");
         var capture = typeof(DecoupledWorldScalePatch);
         var end = Calls(capture, "OnEndCapture");
         Assert(Calls(capture, "OnBeginCapture").Contains("IsSceneCapture") &&

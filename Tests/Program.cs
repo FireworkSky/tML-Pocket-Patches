@@ -51,6 +51,7 @@ internal static class Program
         TestTextureAheadConcurrentForgetAccounting();
         TestHostSessionLazyReadBuffers();
         TestThirtyFpsSpiralBreakerAndUnlimitedTargetFps();
+        TestFramePacerAdaptiveMarginAndCadence();
         TestFullscreenPortraitNormalization();
         TestRenderTargetAllSceneEdges();
         TestLiquidPrepareSameTickReuse();
@@ -446,6 +447,121 @@ internal static class Program
         accumField.SetValue(fakeGame, TimeSpan.FromMilliseconds(33.3));
         FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame);
         Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.FromMilliseconds(33.3), "Non-fixed-timestep Game must leave accumulatedElapsedTime untouched.");
+    }
+
+    private static void TestFramePacerAdaptiveMarginAndCadence()
+    {
+        const long interval = 16_666_700L; // 60 FPS stock step
+        long clock = 1_000_000_000L;
+        long lastSleepTarget = 0;
+        long simulatedOvershoot = 100_000L; // 0.1 ms crisp hrtimer wakeup
+        bool spinning = false;
+
+        var pacer = new FramePacer(
+            interval,
+            nowNsProvider: () =>
+            {
+                if (spinning)
+                {
+                    clock += 50_000L;
+                }
+                return clock;
+            },
+            sleepUntilNs: target =>
+            {
+                lastSleepTarget = target;
+                clock = target + simulatedOvershoot;
+                spinning = true;
+                return true;
+            });
+
+        // Frame 1 anchors deadline without sleeping.
+        pacer.WaitForNextFrame();
+        spinning = false;
+        Assert(lastSleepTarget == 0, "First frame must anchor deadline without sleeping.");
+        Assert(pacer.NextDeadlineNs == 1_000_000_000L + interval, "First frame must schedule one full interval ahead.");
+
+        // Frame 2 finishes early (8 ms work); pacer sleeps to deadline - margin and advances grid cleanly.
+        clock += 8_000_000L;
+        long initialMargin = pacer.SleepMarginNs;
+        long expectedDeadline = pacer.NextDeadlineNs;
+        pacer.WaitForNextFrame();
+        spinning = false;
+        Assert(lastSleepTarget == expectedDeadline - initialMargin, "Pacer must sleep to deadline minus current margin.");
+        Assert(pacer.NextDeadlineNs == expectedDeadline + interval, "Cadence grid must advance by exact interval.");
+        Assert(pacer.SleepMarginNs < initialMargin, "Accurate kernel wakeup must gently tighten margin.");
+
+        // Frame 3 experiences a heavy 900 us kernel wake overshoot; margin must widen immediately.
+        clock = pacer.NextDeadlineNs - 6_000_000L;
+        simulatedOvershoot = 900_000L;
+        pacer.WaitForNextFrame();
+        spinning = false;
+        Assert(pacer.SleepMarginNs >= 1_050_000L, "Overshooting wakeup must widen sleep margin immediately.");
+
+        // Heavy >1-frame spike (e.g. 50 ms GC pause) must re-anchor without sleeping or bursting.
+        long beforeSpike = pacer.NextDeadlineNs;
+        clock = beforeSpike + 40_000_000L;
+        lastSleepTarget = 0;
+        pacer.WaitForNextFrame();
+        spinning = false;
+        Assert(lastSleepTarget == 0, "Late spike must not sleep.");
+        Assert(pacer.NextDeadlineNs == clock + interval, "Heavy spike must re-anchor cleanly to now + interval.");
+
+        // Native pacing active must bypass CPU pacer and clear deadline.
+        Assert(!pacer.WaitForNextFrame(nativeFramePacingActive: true), "Native pacing active must bypass CPU pacer.");
+        Assert(pacer.NextDeadlineNs == 0, "Bypassing CPU pacer must clear deadline.");
+
+        // 60 FPS cap with Swappy OFF must switch PresentationInterval to Immediate.
+        string? prevSwappy = Environment.GetEnvironmentVariable("TML_PERF_SWAPPY");
+        try
+        {
+            Environment.SetEnvironmentVariable("TML_PERF_SWAPPY", "0");
+            FrameRate.Patcher.AttachBridge(null, 60);
+            var pp = new PresentationParameters { PresentationInterval = PresentInterval.One };
+            FrameRate.Patcher.ApplyPresentationInterval(pp);
+            Assert(pp.PresentationInterval == PresentInterval.Immediate,
+                "60 FPS cap with Swappy OFF must use PresentInterval.Immediate.");
+
+            Environment.SetEnvironmentVariable("TML_PERF_SWAPPY", "1");
+            FrameRate.Patcher.ApplyPresentationInterval(pp);
+            Assert(pp.PresentationInterval == PresentInterval.One,
+                "60 FPS cap with Swappy ON must preserve PresentInterval.One.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TML_PERF_SWAPPY", prevSwappy);
+        }
+
+        // Custom frame cap parsing, 60 FPS accumulator floor, sub-60 real-time fixed-step mode, and ADPF/replay routing.
+        Assert(FramePacer.ComputeIntervalNs(60) == 16_666_668L,
+            "60 FPS pacer interval must be >= 16,666,668 ns to avoid under-shooting Terraria's (double)(1f/60f) threshold.");
+        Assert(FrameRate.Patcher.ParseFrameCap(null, legacyHighFpsEnabled: false) == 60 &&
+               FrameRate.Patcher.ParseFrameCap(null, legacyHighFpsEnabled: true) == 120 &&
+               FrameRate.Patcher.ParseFrameCap("0", legacyHighFpsEnabled: false) == 0 &&
+               FrameRate.Patcher.ParseFrameCap("90", legacyHighFpsEnabled: false) == 90 &&
+               FrameRate.Patcher.ParseFrameCap("45", legacyHighFpsEnabled: false) == 45 &&
+               FrameRate.Patcher.ParseFrameCap("144", legacyHighFpsEnabled: false) == 144 &&
+               FrameRate.Patcher.ParseFrameCap("10", legacyHighFpsEnabled: false) == 30 &&
+               FrameRate.Patcher.ParseFrameCap("999", legacyHighFpsEnabled: false) == 240 &&
+               FrameRate.Patcher.ParseFrameCap("bogus", legacyHighFpsEnabled: false) == 60,
+            "ParseFrameCap must handle presets, arbitrary custom ints, clamping (30..240), 0=unlimited, and fallback.");
+        Assert(FrameRate.Patcher.ResolveForegroundFrameSkipMode(30) == Terraria.Enums.FrameSkipMode.On &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(45) == Terraria.Enums.FrameSkipMode.On &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(60) == Terraria.Enums.FrameSkipMode.Off &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(90) == Terraria.Enums.FrameSkipMode.Off &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(0) == Terraria.Enums.FrameSkipMode.Off,
+            "Sub-60 caps must use FrameSkipMode.On (real-time 60 Hz sim); >=60 and unlimited must use FrameSkipMode.Off.");
+        Assert(!FrameRate.Patcher.IsHighFpsCap(45) && !FrameRate.Patcher.IsHighFpsCap(60) &&
+               FrameRate.Patcher.IsHighFpsCap(75) && FrameRate.Patcher.IsHighFpsCap(90) &&
+               FrameRate.Patcher.IsHighFpsCap(144) && FrameRate.Patcher.IsHighFpsCap(0),
+            "IsHighFpsCap must enable high-FPS optimizations for >60 and unlimited only.");
+        Assert(AdpfPatch.ResolveAdpfTargetFps(45) == 45 &&
+               AdpfPatch.ResolveAdpfTargetFps(90) == 90 &&
+               AdpfPatch.ResolveAdpfTargetFps(120) == 120 &&
+               AdpfPatch.ResolveAdpfTargetFps(144) == 120 &&
+               AdpfPatch.ResolveAdpfTargetFps(240) == 120 &&
+               AdpfPatch.ResolveAdpfTargetFps(0) == 120,
+            "ADPF target FPS must track <=120 caps directly and anchor >120/unlimited at 120 Hz.");
     }
 
     private static void TestFullscreenPortraitNormalization()

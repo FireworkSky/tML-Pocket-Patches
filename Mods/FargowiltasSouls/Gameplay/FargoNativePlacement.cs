@@ -193,26 +193,6 @@ public partial class MobileInventorySystem
 			|| system.statPlace.Hit(point) || system.potionPlace.Hit(point) || system.treePlace.Hit(point);
 	}
 
-	internal static bool TryUpdateFargoMode(On_UserInterface.orig_Update orig, UserInterface ui, GameTime time)
-	{
-		// Only the mode badge polls right-click. Keep its own cooldown, difficulty checks
-		// and multiplayer policy, without starting the left-drag that writes its config.
-		if (MobileModPopupTouch.Current is not { Phase: MobileModPopupTouch.Phase.Down, Target: { } state }
-			|| state != ui.CurrentState || Instance?.modePlace.Element is not { } badge
-			|| badge.Parent != state || !Active || !badge.ContainsPoint(Main.MouseScreen)) return false;
-		bool left = Main.mouseLeft, right = Main.mouseRight;
-		try {
-			Main.mouseLeft = false;
-			Main.mouseRight = true;
-			MobileSpriteLayerLayout.UpdateInterface(orig, ui, time);
-		}
-		finally {
-			Main.mouseLeft = left;
-			Main.mouseRight = right;
-		}
-		return true;
-	}
-
 	private void UpdateFargoPlacement(On_UserInterface.orig_Update orig, UserInterface ui, GameTime time)
 	{
 		bool placed = PlaceFargo(ui); // UserInterface dispatches clicks before calling UIState.Update.

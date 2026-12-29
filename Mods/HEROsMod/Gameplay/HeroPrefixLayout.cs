@@ -13,21 +13,18 @@ public sealed partial class MobileExternalUiSystem
 	private static void LoadHeroPrefix(LegacyViewApi api, Type window)
 	{
 		if (api?.SetPosition == null || api.LocalPosition == null || window == null || !api.BaseView.IsAssignableFrom(window)) return;
-		var slot = window.GetField("itemSlot", Flags);
-		heroPrefix = new HeroPrefixLayout(api, window, CompileFieldGetter<object>(slot),
-			CompileFieldGetter<bool>(slot?.FieldType.GetField("functionalSlot", Flags)));
+		heroPrefix = new HeroPrefixLayout(api, window);
 		heroPrefix.Bind();
 	}
 
 	// HERO opens a draggable UIKit window from its toolbar without entering
 	// Terraria's NPC menu. Move the window itself so its list and slot move together.
-	private sealed class HeroPrefixLayout(LegacyViewApi api, Type window, Func<object, object> itemSlot, Func<object, bool> functional)
+	private sealed class HeroPrefixLayout(LegacyViewApi api, Type window)
 	{
 		private object panel;
 		private Vector2 original, placed;
 		private bool dragged;
 		private int seen;
-		private LegacyUiButton button;
 
 		internal bool Visible => panel != null && seen >= observedFrame - 1 && api.Visible(panel);
 		internal void Bind() => InstallLegacyViewHooks(window, api.BaseView);
@@ -61,20 +58,10 @@ public sealed partial class MobileExternalUiSystem
 			api.SetPosition(view, placed);
 		}
 
-		internal LegacyUiButton Slot(object view)
-		{
-			if (!Visible || !ReferenceEquals(itemSlot?.Invoke(panel), view) || functional?.Invoke(view) != true
-				|| !api.Visible(view) || api.LeftClick?.Invoke(view) is not { } click) return null;
-			if (button?.View != view || button.Click != click)
-				button = new(view, click, api.BaseView.GetField("exclusiveControl", Flags));
-			return button;
-		}
-
 		internal void Reset()
 		{
 			if (panel != null && !dragged && api.LocalPosition(panel) == placed) api.SetPosition(panel, original);
 			panel = null;
-			button = null;
 			dragged = false;
 		}
 	}

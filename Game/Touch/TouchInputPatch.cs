@@ -40,8 +40,8 @@ internal static class TouchInputPatch
     private static long _nextAppContextRefreshMs;
     private static Func<bool>? _pointerDeviceActive;
     private static Func<bool, (bool UseHardware, (Vector2 Position, bool Pressed)? Touch)>? _cachedSdlInput;
-    private static Func<Vector2?>? _cachedMapRightClick;
-    private static bool _mapRightDown;
+    private static Func<Vector2?>? _cachedTouchRightClick;
+    private static bool _touchRightDown;
     public static void Apply(List<IDisposable> hooks, Assembly tModLoaderAssembly)
     {
         const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
@@ -108,7 +108,7 @@ internal static class TouchInputPatch
         _nextAppContextRefreshMs = now + 250;
         _pointerDeviceActive = AppContext.GetData("MobileLauncher.PointerDeviceActive") as Func<bool>;
         _cachedSdlInput = AppContext.GetData("MobileLauncher.SdlPointerInput") as Func<bool, (bool UseHardware, (Vector2 Position, bool Pressed)? Touch)>;
-        _cachedMapRightClick = AppContext.GetData("MobileLauncher.MapRightClick") as Func<Vector2?>;
+        _cachedTouchRightClick = AppContext.GetData("MobileLauncher.TouchRightClick") as Func<Vector2?>;
     }
 
     private static bool UsesPointerDevice()
@@ -166,7 +166,7 @@ internal static class TouchInputPatch
             var hardware = HardwareMouse.Read();
             bool requested = Main.hasFocus && hardware.WantsPointer(PlayerInput.UsingGamepad);
             var (useHardware, pointer) = _cachedSdlInput?.Invoke(requested) ?? (requested, null);
-            var mapClick = _cachedMapRightClick?.Invoke();
+            var rightClick = _cachedTouchRightClick?.Invoke();
             if (useHardware)
             {
                 ResetTouchState();
@@ -175,8 +175,8 @@ internal static class TouchInputPatch
             else
             {
                 _hardwareMouse = null;
-                _mapRightDown = mapClick.HasValue;
-                if (mapClick is Vector2 screen) pointer = (screen, false);
+                _touchRightDown = rightClick.HasValue;
+                if (rightClick is Vector2 screen) pointer = (screen, false);
                 ApplyTouchToPlayerInput(pointer);
                 TraceTouch();
                 return;
@@ -243,12 +243,12 @@ internal static class TouchInputPatch
         var scale = PlayerInput.RawMouseScale;
         __result = TouchSnapshot(HardwareMouse.RawCoordinate(_lastPosition.X, scale.X),
             HardwareMouse.RawCoordinate(_lastPosition.Y, scale.Y), __result.ScrollWheelValue,
-            _touchPressed && !MenuPressConsumed(), _mapRightDown);
+            _touchPressed && !MenuPressConsumed(), _touchRightDown);
     }
 
-    internal static MouseState TouchSnapshot(int x, int y, int wheel, bool pressed, bool mapRight) =>
-        new(x, y, wheel, pressed && !mapRight ? ButtonState.Pressed : ButtonState.Released,
-            ButtonState.Released, mapRight ? ButtonState.Pressed : ButtonState.Released,
+    internal static MouseState TouchSnapshot(int x, int y, int wheel, bool pressed, bool rightDown) =>
+        new(x, y, wheel, pressed && !rightDown ? ButtonState.Pressed : ButtonState.Released,
+            ButtonState.Released, rightDown ? ButtonState.Pressed : ButtonState.Released,
             ButtonState.Released, ButtonState.Released);
 
     public static bool HideGameCursorPrefix()
@@ -313,7 +313,7 @@ internal static class TouchInputPatch
         if (!pointer.HasValue && PlayerInput.UsingGamepad) return;
 
         var mouse = TouchSnapshot((int)_lastPosition.X, (int)_lastPosition.Y, wheel,
-            _touchPressed && !MenuPressConsumed(), _mapRightDown);
+            _touchPressed && !MenuPressConsumed(), _touchRightDown);
         PlayerInput.MouseInfo = mouse;
         bool changed = mouse != PlayerInput.MouseInfoOld;
         if (changed || pointer.HasValue)
@@ -339,7 +339,7 @@ internal static class TouchInputPatch
     {
         _lastPosition = default;
         _hardwareMouse = null;
-        _mapRightDown = false;
+        _touchRightDown = false;
         _menuPressHeld = _menuPressConsumed = false;
         _menuPressState = null;
         _touchPressed = false;

@@ -67,12 +67,12 @@ internal sealed class FramePacer
     {
         int clamped = Math.Max(1, framesPerSecond);
         long interval = (long)Math.Ceiling((double)NanosecondsPerSecond / clamped);
-        // Terraria's FrameSkipMode.Off accumulator compares against (double)(1f / 60f)
-        // = 0.01666666753590107 s (16,666,667.536 ns). Keep 60 FPS cap >= 16,666,668 ns
-        // so single-step frames never under-shoot the accumulator threshold.
-        if (clamped == 60 && interval < 16_666_668L)
+        // Match FNA's 166,667-tick (16.6667 ms) fixed step, which is also >= Terraria's
+        // (double)(1f / 60f) = 16,666,667.536 ns accumulator threshold, so neither
+        // Game.Tick (Thread.Sleep(1)) nor FrameSkipMode.Off/Subtle under-shoots.
+        if (clamped == 60 && interval < 16_666_700L)
         {
-            return 16_666_668L;
+            return 16_666_700L;
         }
         return interval;
     }
@@ -81,6 +81,15 @@ internal sealed class FramePacer
     {
         deadlineNs = 0;
         sleepMarginNs = DefaultSleepMarginNs;
+    }
+
+    internal void AdvanceDeadlineIfPast()
+    {
+        long now = NowNs();
+        if (deadlineNs == 0 || deadlineNs <= now)
+        {
+            deadlineNs = now + intervalNs;
+        }
     }
 
     internal bool WaitForNextFrame(bool nativeFramePacingActive)

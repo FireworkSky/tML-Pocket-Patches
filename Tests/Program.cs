@@ -545,12 +545,26 @@ internal static class Program
                FrameRate.Patcher.ParseFrameCap("999", legacyHighFpsEnabled: false) == 240 &&
                FrameRate.Patcher.ParseFrameCap("bogus", legacyHighFpsEnabled: false) == 60,
             "ParseFrameCap must handle presets, arbitrary custom ints, clamping (30..240), 0=unlimited, and fallback.");
-        Assert(FrameRate.Patcher.ResolveForegroundFrameSkipMode(30) == Terraria.Enums.FrameSkipMode.On &&
-               FrameRate.Patcher.ResolveForegroundFrameSkipMode(45) == Terraria.Enums.FrameSkipMode.On &&
-               FrameRate.Patcher.ResolveForegroundFrameSkipMode(60) == Terraria.Enums.FrameSkipMode.Off &&
-               FrameRate.Patcher.ResolveForegroundFrameSkipMode(90) == Terraria.Enums.FrameSkipMode.Off &&
-               FrameRate.Patcher.ResolveForegroundFrameSkipMode(0) == Terraria.Enums.FrameSkipMode.Off,
-            "Sub-60 caps must use FrameSkipMode.On (real-time 60 Hz sim); >=60 and unlimited must use FrameSkipMode.Off.");
+        Assert(FrameRate.Patcher.ResolveForegroundFrameSkipMode(30, Terraria.Enums.FrameSkipMode.Off) == Terraria.Enums.FrameSkipMode.On &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(45, Terraria.Enums.FrameSkipMode.Subtle) == Terraria.Enums.FrameSkipMode.On &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(60, Terraria.Enums.FrameSkipMode.On) == Terraria.Enums.FrameSkipMode.On &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(60, Terraria.Enums.FrameSkipMode.Subtle) == Terraria.Enums.FrameSkipMode.Subtle &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(60, Terraria.Enums.FrameSkipMode.Off) == Terraria.Enums.FrameSkipMode.Off &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(90, Terraria.Enums.FrameSkipMode.On) == Terraria.Enums.FrameSkipMode.Off &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(0, Terraria.Enums.FrameSkipMode.On) == Terraria.Enums.FrameSkipMode.Off,
+            "Sub-60 caps must force FrameSkipMode.On, 60 FPS must honor the user's FrameSkipMode, and >60/unlimited must force FrameSkipMode.Off.");
+        Assert(FrameRate.Patcher.ResolveForegroundFixedTimeStep(45, Terraria.Enums.FrameSkipMode.Off) &&
+               FrameRate.Patcher.ResolveForegroundFixedTimeStep(60, Terraria.Enums.FrameSkipMode.On) &&
+               !FrameRate.Patcher.ResolveForegroundFixedTimeStep(60, Terraria.Enums.FrameSkipMode.Subtle) &&
+               !FrameRate.Patcher.ResolveForegroundFixedTimeStep(60, Terraria.Enums.FrameSkipMode.Off) &&
+               !FrameRate.Patcher.ResolveForegroundFixedTimeStep(90, Terraria.Enums.FrameSkipMode.On) &&
+               !FrameRate.Patcher.ResolveForegroundFixedTimeStep(0, Terraria.Enums.FrameSkipMode.On),
+            "IsFixedTimeStep must be enabled for sub-60 caps and 60 FPS with FrameSkipMode.On only.");
+        Assert(!FrameRate.Patcher.ShouldSkipPacerForSubtleCatchUp(Terraria.Enums.FrameSkipMode.On, 0.05) &&
+               !FrameRate.Patcher.ShouldSkipPacerForSubtleCatchUp(Terraria.Enums.FrameSkipMode.Off, 0.05) &&
+               !FrameRate.Patcher.ShouldSkipPacerForSubtleCatchUp(Terraria.Enums.FrameSkipMode.Subtle, 0.01) &&
+               FrameRate.Patcher.ShouldSkipPacerForSubtleCatchUp(Terraria.Enums.FrameSkipMode.Subtle, (double)(1f / 60f)),
+            "Subtle catch-up pacer bypass must trigger only for FrameSkipMode.Subtle when a full 1/60s step is queued.");
         Assert(!FrameRate.Patcher.IsHighFpsCap(45) && !FrameRate.Patcher.IsHighFpsCap(60) &&
                FrameRate.Patcher.IsHighFpsCap(75) && FrameRate.Patcher.IsHighFpsCap(90) &&
                FrameRate.Patcher.IsHighFpsCap(144) && FrameRate.Patcher.IsHighFpsCap(0),

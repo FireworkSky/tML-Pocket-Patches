@@ -24,6 +24,7 @@ public static class Patcher
     internal const int MaxCustomFrameCap = 240;
     internal const int MaxFixedStepUpdatesPerDraw = 5;
     private const double OneSixtiethSeconds = 1.0 / 60.0;
+    private const double SubtleStepThresholdSeconds = (double)(1f / 60f);
     private const long DefaultFixedStepTicks = 166667L;
 
     internal static int ParseFrameCap(string? rawEnv, bool legacyHighFpsEnabled)
@@ -54,8 +55,33 @@ public static class Patcher
 
     internal static bool IsSubSixtyCap(int frameCap) => frameCap > 0 && frameCap < 60;
 
-    internal static FrameSkipMode ResolveForegroundFrameSkipMode(int frameCap) =>
-        IsSubSixtyCap(frameCap) ? FrameSkipMode.On : FrameSkipMode.Off;
+    internal static FrameSkipMode ResolveForegroundFrameSkipMode(
+        int frameCap,
+        FrameSkipMode userFrameSkipMode = FrameSkipMode.Off)
+    {
+        if (IsSubSixtyCap(frameCap))
+        {
+            return FrameSkipMode.On;
+        }
+
+        if (IsHighFpsCap(frameCap))
+        {
+            return FrameSkipMode.Off;
+        }
+
+        return userFrameSkipMode;
+    }
+
+    internal static bool ResolveForegroundFixedTimeStep(
+        int frameCap,
+        FrameSkipMode userFrameSkipMode = FrameSkipMode.Off) =>
+        ResolveForegroundFrameSkipMode(frameCap, userFrameSkipMode) == FrameSkipMode.On;
+
+    internal static bool ShouldSkipPacerForSubtleCatchUp(
+        FrameSkipMode effectiveFrameSkipMode,
+        double updateTimeAccumulator) =>
+        effectiveFrameSkipMode == FrameSkipMode.Subtle &&
+        updateTimeAccumulator >= SubtleStepThresholdSeconds;
 
     internal static bool ShouldCapFixedStepCatchUp(
         int updatesSinceLastPresent,
@@ -170,7 +196,9 @@ public static class Patcher
     {
         bridge = androidBridge;
         foregroundFrameCap = frameCap;
-        pacer = new FramePacer(frameCap > 0 ? frameCap : 120);
+        pacer = frameCap == 60
+            ? new FramePacer(DefaultFixedStepTicks * 100L)
+            : new FramePacer(frameCap > 0 ? frameCap : 120);
         stockPacer.Reset();
         spiralBreaker.Reset();
         updatesSinceLastPresent = 0;
@@ -213,15 +241,16 @@ public static class Patcher
 
     private static void OnStockSixtyFpsDoUpdate(DoUpdateOrig orig, Main main, ref GameTime gameTime)
     {
-        bool guardActive = (timingHook == null || IsSubSixtyCap(foregroundFrameCap)) && !Main.dedServ;
+        bool guardActive = (timingHook == null || !IsHighFpsCap(foregroundFrameCap)) && !Main.dedServ;
         if (guardActive)
         {
             // Only count fixed-timestep catch-up ticks (FrameSkipMode.On); under Subtle/Off,
             // spin-wait ticks return via SuppressDraw() before accumulating 1/60s and must never
             // zero Main.UpdateTimeAccumulator (causes a permanent 0 FPS livelock).
-            bool effectiveFrameSkipOn = timingHook != null
-                ? IsSubSixtyCap(foregroundFrameCap)
-                : Main.FrameSkipMode == FrameSkipMode.On;
+            FrameSkipMode effectiveMode = timingHook != null && IsForeground
+                ? ResolveForegroundFrameSkipMode(foregroundFrameCap, Main.FrameSkipMode)
+                : Main.FrameSkipMode;
+            bool effectiveFrameSkipOn = effectiveMode == FrameSkipMode.On;
             bool fixedStepOn = main.IsFixedTimeStep && effectiveFrameSkipOn;
             if (fixedStepOn)
             {
@@ -297,7 +326,7 @@ public static class Patcher
         int updates = updatesSinceLastPresent;
         updatesSinceLastPresent = 0;
 
-        if (timingHook == null && foregroundFrameCap == 60 && IsForeground &&
+        if (foregroundFrameCap == 60 && IsForeground &&
             !Main.gameMenu && !Main.gamePaused && !Performance.ModLoadFastPathPatch.IsLoadingOrSplash)
         {
             if (spiralBreaker.ObservePresent(updates, frameMs, presentMs))
@@ -401,7 +430,11 @@ public static class Patcher
                 : UseNativePacing
                     ? "swappy"
                     : FramePacer.IsNativeHighResTimerAvailable ? "native-rtss" : "cpu-rtss";
-            string simMode = IsSubSixtyCap(foregroundFrameCap) ? "fixed-step-60hz" : "60hz-accumulator";
+            string simMode = IsSubSixtyCap(foregroundFrameCap)
+                ? "fixed-step-60hz"
+                : foregroundFrameCap == 60
+                    ? $"stock-60hz(frameSkip={Main.FrameSkipMode})"
+                    : "60hz-accumulator";
             Console.WriteLine($"[TModLoaderFrameRatePatch] Ready: foreground render cap={cap}, native simulation={simMode}, pacing={pacing}; tML MVID={typeof(Main).Module.ModuleVersionId}.");
             Main.QueueMainThreadAction(() =>
             {
@@ -458,7 +491,7 @@ public static class Patcher
     }
 
     private static FrameSkipMode ReadFrameSkip() =>
-        IsForeground ? ResolveForegroundFrameSkipMode(foregroundFrameCap) : Main.FrameSkipMode;
+        IsForeground ? ResolveForegroundFrameSkipMode(foregroundFrameCap, Main.FrameSkipMode) : Main.FrameSkipMode;
 
     private static void Tick(TickOrig orig, Game game)
     {
@@ -483,9 +516,10 @@ public static class Patcher
                     }
                 }
             }
-            if (foregroundFrameCap != 0)
+            FrameSkipMode effectiveFrameSkip = ResolveForegroundFrameSkipMode(foregroundFrameCap, Main.FrameSkipMode);
+            if (foregroundFrameCap != 0 && !ShouldSkipPacerForSubtleCatchUp(effectiveFrameSkip, Main.UpdateTimeAccumulator))
                 pacer.WaitForNextFrame(IsNativeFramePacingActive());
-            game.IsFixedTimeStep = IsSubSixtyCap(foregroundFrameCap);
+            game.IsFixedTimeStep = effectiveFrameSkip == FrameSkipMode.On;
         }
         else pacer.Reset();
         orig(game);

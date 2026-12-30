@@ -185,6 +185,9 @@ internal static class Program
         Assert(pixelTokens.Contains(typeof(ScannerFixture).GetMethod(nameof(ScannerFixture.ReadDelegate))!.MetadataToken) &&
             LazyTexturesPatch.RequiresRealPixelsForTest(image), "Indirect pixel access requires real textures.");
         Assert(!pixelTokens.Contains(texLoadToken), "LoadTextureProbe must not match PixelMethodTokens.");
+        Assert(LazyTexturesPatch.ShouldDeferMode(AssetRequestMode.AsyncLoad), "AsyncLoad must remain deferrable.");
+        Assert(!LazyTexturesPatch.ShouldDeferMode(AssetRequestMode.ImmediateLoad), "ImmediateLoad must never be replaced by a 1x1 stand-in.");
+        Assert(!LazyTexturesPatch.ShouldDeferMode(AssetRequestMode.DoNotLoad), "DoNotLoad must not be deferred.");
     }
 
     private static void TestLightingBudgetRestore()

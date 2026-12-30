@@ -181,6 +181,8 @@ internal static class ModPackFixesOtherMods
     {
         Interlocked.Exchange(ref _skyCloudLastTs, 0L);
         _shrapnelCheckedAt = uint.MaxValue;
+        _masoLastState = long.MinValue;
+        _masoLastSent = 0;
         ForgetSteadyLight();
     }
 
@@ -740,7 +742,7 @@ internal static class ModPackFixesOtherMods
             if (mod is null || name is null || !Program.IsMainThread) return orig(mod!, name!, type);
             if (EquipSlots.TryGetValue((mod, name, type), out int slot)) return slot;
             slot = orig(mod, name, type);
-            EquipSlots[(mod, name, type)] = slot;
+            if (slot >= 0) EquipSlots[(mod, name, type)] = slot;
             return slot;
         }), order));
 
@@ -752,7 +754,7 @@ internal static class ModPackFixesOtherMods
                 if (mod is null || name is null || !Program.IsMainThread) return orig(mod!, name!, type);
                 if (EquipTextures.TryGetValue((mod, name, type), out EquipTexture? tex)) return tex;
                 tex = orig(mod, name, type);
-                EquipTextures[(mod, name, type)] = tex;
+                if (tex is not null) EquipTextures[(mod, name, type)] = tex;
                 return tex;
             }), order));
         }
@@ -1249,7 +1251,7 @@ internal static class ModPackFixesOtherMods
 
     private static void ThrottledMasoSendData(int msgType, int remoteClient, int ignoreClient, NetworkText text, int number, float number2, float number3, float number4, int number5, int number6, int number7)
     {
-        if (msgType == 7 && Main.netMode == 2 && _masoState is not null)
+        if (msgType == 7 && remoteClient == -1 && Main.netMode == 2 && _masoState is not null)
         {
             long state = _masoState() * 31 + (Main.bloodMoon ? 2 : 0) + (Main.eclipse ? 1 : 0);
             if (state == _masoLastState && Main.GameUpdateCount - _masoLastSent < 60) return;

@@ -82,7 +82,10 @@ internal static class DedicatedServer
                     throw new IOException(PatchText.Get("ListenFailed"));
                 if (server.HasExited) throw new IOException(PatchText.Get("ExitBeforeConnect"));
                 if (signal.Length == 0 && File.Exists(path + ".progress"))
-                    stage = File.ReadAllText(path + ".progress");
+                {
+                    try { stage = File.ReadAllText(path + ".progress"); }
+                    catch (IOException) { }
+                }
                 if (elapsed.Elapsed >= TimeSpan.FromMinutes(5))
                     throw new TimeoutException(PatchText.Get("StartupTimeout"));
                 bool waiting = await Main.RunOnMainThread(() => {
@@ -139,8 +142,12 @@ internal static class DedicatedServer
         }
         finally
         {
-            if (!connected) File.Delete(path);
-            File.Delete(path + ".progress");
+            if (!connected)
+            {
+                try { server?.Dispose(); } catch { }
+                try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+            try { File.Delete(path + ".progress"); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             Main.QueueMainThreadAction(() => { if (pendingStartup == id) pendingStartup = null; });
         }
     }
@@ -207,7 +214,10 @@ internal static class DedicatedServer
             if (Netplay.HasClients) path = null; // A connected room follows tML's normal disconnect lifecycle.
             if (Environment.GetEnvironmentVariable("TML_SERVER_OWNER_EXITED") == "1" ||
                 (path != null && !File.Exists(path)))
+            {
                 Netplay.Disconnect = true;
+                break;
+            }
         }
     }
 }

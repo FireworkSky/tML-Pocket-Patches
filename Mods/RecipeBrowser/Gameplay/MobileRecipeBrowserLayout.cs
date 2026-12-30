@@ -68,9 +68,17 @@ public sealed partial class MobileExternalUiSystem
 		UIElement panel = Panel(field);
 		object config = browserConfig?.GetValue(null);
 		if (panel == null || config == null) return;
+		CalculatedStyle bounds = panel.GetOuterDimensions();
+		if (panel.Left.Percent != 0f || panel.Top.Percent != 0f || panel.HAlign != 0f || panel.VAlign != 0f) {
+			Vector2 parentOrigin = panel.Parent?.GetInnerDimensions().Position() ?? Vector2.Zero;
+			panel.HAlign = 0f;
+			panel.VAlign = 0f;
+			panel.Left.Set(bounds.X - parentOrigin.X, 0f);
+			panel.Top.Set(bounds.Y - parentOrigin.Y, 0f);
+			panel.Recalculate();
+		}
 		position.SetValue(config, new Vector2(panel.Left.Pixels, panel.Top.Pixels));
 		if (field == browserPanel && browserSize?.CanWrite == true) {
-			CalculatedStyle bounds = panel.GetOuterDimensions();
 			browserSize.SetValue(config, new Vector2(bounds.Width, bounds.Height));
 		}
 		if (saveBrowserConfig != null) {
@@ -101,6 +109,8 @@ public sealed partial class MobileExternalUiSystem
 
 	private static void UnloadBrowserLayout()
 	{
+		ExternalUiLayoutRegistry.Remove("RecipeBrowser.MainPanel");
+		ExternalUiLayoutRegistry.Remove("RecipeBrowser.Favorites");
 		if (subscribedBrowser != null) subscribedBrowser.OnLeftClick -= BrowserClicked;
 		subscribedBrowser = null;
 		browserPanel = favoritesPanel = browserConfig = null;

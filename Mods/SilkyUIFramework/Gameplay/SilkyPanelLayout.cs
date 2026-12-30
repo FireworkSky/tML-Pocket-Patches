@@ -149,10 +149,18 @@ public sealed partial class MobileExternalUiSystem
 		return SilkyLocalPoint(ui, point);
 	}
 
-	private static void HookSilkyLeftEvent(ILCursor cursor, Type view, Type mouseEvent, string name)
+	private static void HookSilkyMouseEvent(ILCursor cursor, Type view, Type mouseEvent, string name, bool required)
 	{
 		var method = view.GetMethod(name, [mouseEvent]);
-		cursor.GotoNext(MoveType.Before, i => i.MatchCallvirt(method));
+		if (method == null) {
+			if (required) throw new MissingMethodException(view.FullName, name);
+			return;
+		}
+		cursor.Index = 0;
+		if (!cursor.TryGotoNext(MoveType.Before, i => i.MatchCallvirt(method))) {
+			if (required) throw new InvalidOperationException($"Could not find callvirt {view.Name}.{name}");
+			return;
+		}
 		// Preserve virtual dispatch, including bubbling from the thumb or track to its slider.
 		var target = Expression.Parameter(typeof(object));
 		var argument = Expression.Parameter(typeof(object));
@@ -166,11 +174,15 @@ public sealed partial class MobileExternalUiSystem
 				return;
 			}
 			int x = Main.mouseX, y = Main.mouseY, lastX = Main.lastMouseX, lastY = Main.lastMouseY;
+			int inputX = PlayerInput.MouseX, inputY = PlayerInput.MouseY;
+			var info = PlayerInput.MouseInfo; var oldInfo = PlayerInput.MouseInfoOld;
 			try {
 				MapSilkyDrawPointer(ui);
 				invoke(element, evt);
 			} finally {
 				Main.mouseX = x; Main.mouseY = y; Main.lastMouseX = lastX; Main.lastMouseY = lastY;
+				PlayerInput.MouseX = inputX; PlayerInput.MouseY = inputY;
+				PlayerInput.MouseInfo = info; PlayerInput.MouseInfoOld = oldInfo;
 			}
 		});
 	}
@@ -203,8 +215,11 @@ public sealed partial class MobileExternalUiSystem
 				c.GotoNext(MoveType.After, i => i.MatchLdfld(root, "RenderTargetMatrix"));
 				c.Emit(OpCodes.Ldarg_0);
 				c.EmitDelegate<Func<Matrix, object, Matrix>>((matrix, body) => {
-					var t = SilkyTransform(silkyViewUi(body));
-					return matrix * t.Placement.InPixels(MobileUiScale.EffectiveModScale).Matrix;
+					var uiObj = silkyViewUi(body);
+					var t = SilkyTransform(uiObj);
+					float pixels = uiObj != null && silkyByUi.TryGetValue(uiObj, out var panel) && panel.DrawScale > 0f
+						? panel.DrawScale : MobileUiScale.EffectiveModScale;
+					return matrix * t.Placement.InPixels(pixels).Matrix;
 				});
 			}));
 			// HitTest's argument and UIMouseEvent's captured point are independent of Main.mouseX/Y.
@@ -221,12 +236,20 @@ public sealed partial class MobileExternalUiSystem
 				c.EmitDelegate<Func<Vector2, object, Vector2>>(SilkyEventPoint);
 			}));
 			var inputState = mod.Code.GetType("SilkyUIFramework.SilkyUIInputState", true);
-			silkyLayoutHooks.Add(new ILHook(inputState.GetMethod("HandleMouseDown", Flags), il =>
-				HookSilkyLeftEvent(new ILCursor(il), view, mouseEvent, "OnLeftMouseDown")));
+			silkyLayoutHooks.Add(new ILHook(inputState.GetMethod("HandleMouseDown", Flags), il => {
+				var c = new ILCursor(il);
+				HookSilkyMouseEvent(c, view, mouseEvent, "OnLeftMouseDown", required: true);
+				HookSilkyMouseEvent(c, view, mouseEvent, "OnRightMouseDown", required: false);
+				HookSilkyMouseEvent(c, view, mouseEvent, "OnMiddleMouseDown", required: false);
+			}));
 			silkyLayoutHooks.Add(new ILHook(inputState.GetMethod("HandleMouseUp", Flags), il => {
 				var c = new ILCursor(il);
-				HookSilkyLeftEvent(c, view, mouseEvent, "OnLeftMouseUp");
-				HookSilkyLeftEvent(c, view, mouseEvent, "OnLeftMouseClick");
+				HookSilkyMouseEvent(c, view, mouseEvent, "OnLeftMouseUp", required: true);
+				HookSilkyMouseEvent(c, view, mouseEvent, "OnLeftMouseClick", required: true);
+				HookSilkyMouseEvent(c, view, mouseEvent, "OnRightMouseUp", required: false);
+				HookSilkyMouseEvent(c, view, mouseEvent, "OnRightMouseClick", required: false);
+				HookSilkyMouseEvent(c, view, mouseEvent, "OnMiddleMouseUp", required: false);
+				HookSilkyMouseEvent(c, view, mouseEvent, "OnMiddleMouseClick", required: false);
 			}));
 			// Preserve screen dimensions from the framework's SetZoom, then remap the mouse
 			// before it updates dragging, sliders and text selection.
@@ -241,6 +264,8 @@ public sealed partial class MobileExternalUiSystem
 			HookSilkyUpdate(ui, "Update", nameof(UpdateSilkyUi), typeof(Action<,>), typeof(Action<,,>), [typeof(GameTime)]);
 		}
 		catch (Exception error) {
+			silkyInputHook?.Dispose();
+			silkyInputHook = null;
 			UnloadSilkyLayout();
 			MobileControlsSession.Logger.Warn("Could not bind SilkyUI layout", error);
 		}
@@ -264,21 +289,44 @@ public sealed partial class MobileExternalUiSystem
 
 	private static void MapSilkyDrawPointer(object ui)
 	{
+		float pixels = ui != null && silkyByUi.TryGetValue(ui, out var panel) && panel.DrawScale > 0f
+			? panel.DrawScale : MobileUiScale.EffectiveModScale;
 		if (!Main.gameMenu && MobileJoystickConfig.Instance?.EnableMobileControls == true && silkyCoordinates.TryGetValue(ui, out _)) {
 			var screen = MobileModPopupTouch.PointerScope.ScreenPosition;
 			var previous = MobileModPopupTouch.PointerScope.LastScreenPosition;
+			var pixelPlacement = SilkyTransform(ui).Placement.InPixels(pixels);
+			var native = pixelPlacement.Inverse(screen);
+			var nativeLast = pixelPlacement.Inverse(previous);
 			var point = SilkyScreenPoint(ui, screen);
 			var last = SilkyScreenPoint(ui, previous);
-			Main.mouseX = (int)MathF.Round(point.X); Main.mouseY = (int)MathF.Round(point.Y);
+			Main.mouseX = (int)MathF.Round(point.X);
+			Main.mouseY = (int)MathF.Round(point.Y);
 			Main.lastMouseX = (int)MathF.Round(last.X); Main.lastMouseY = (int)MathF.Round(last.Y);
+			PlayerInput.MouseX = (int)MathF.Round(native.X);
+			PlayerInput.MouseY = (int)MathF.Round(native.Y);
+			PlayerInput.MouseInfo = MobileMouseButtons.WithUiPointer(PlayerInput.MouseInfo, native,
+				PlayerInput.MouseInfo.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed);
+			PlayerInput.MouseInfoOld = MobileMouseButtons.WithUiPointer(PlayerInput.MouseInfoOld, nativeLast,
+				PlayerInput.MouseInfoOld.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed);
 			return;
 		}
 		var t = SilkyTransform(ui);
 		if (t == LegacyUiTransform.Identity) return;
 		var now = t.Placement.Inverse(new Vector2(Main.mouseX, Main.mouseY));
 		var priorPoint = t.Placement.Inverse(new Vector2(Main.lastMouseX, Main.lastMouseY));
-		Main.mouseX = (int)MathF.Round(now.X); Main.mouseY = (int)MathF.Round(now.Y);
+		var fallbackPixels = t.Placement.InPixels(pixels);
+		var inputNow = fallbackPixels.Inverse(new Vector2(PlayerInput.MouseX, PlayerInput.MouseY));
+		var infoNow = fallbackPixels.Inverse(new Vector2(PlayerInput.MouseInfo.X, PlayerInput.MouseInfo.Y));
+		var infoOld = fallbackPixels.Inverse(new Vector2(PlayerInput.MouseInfoOld.X, PlayerInput.MouseInfoOld.Y));
+		Main.mouseX = (int)MathF.Round(now.X);
+		Main.mouseY = (int)MathF.Round(now.Y);
 		Main.lastMouseX = (int)MathF.Round(priorPoint.X); Main.lastMouseY = (int)MathF.Round(priorPoint.Y);
+		PlayerInput.MouseX = (int)MathF.Round(inputNow.X);
+		PlayerInput.MouseY = (int)MathF.Round(inputNow.Y);
+		PlayerInput.MouseInfo = MobileMouseButtons.WithUiPointer(PlayerInput.MouseInfo, infoNow,
+			PlayerInput.MouseInfo.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed);
+		PlayerInput.MouseInfoOld = MobileMouseButtons.WithUiPointer(PlayerInput.MouseInfoOld, infoOld,
+			PlayerInput.MouseInfoOld.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed);
 	}
 
 	private static void UpdateSilkyManager<T>(Action<T, GameTime> next, T manager, GameTime time) where T : class
@@ -297,10 +345,14 @@ public sealed partial class MobileExternalUiSystem
 	{
 		RememberSilkyMatrix(ui, MobileItemDrawing.Transform(batch));
 		int x = Main.mouseX, y = Main.mouseY, lastX = Main.lastMouseX, lastY = Main.lastMouseY;
+		int inputX = PlayerInput.MouseX, inputY = PlayerInput.MouseY;
+		var info = PlayerInput.MouseInfo; var oldInfo = PlayerInput.MouseInfoOld;
 		try { next(ui, time, batch); }
 		finally {
 			Main.mouseX = x; Main.mouseY = y;
 			Main.lastMouseX = lastX; Main.lastMouseY = lastY;
+			PlayerInput.MouseX = inputX; PlayerInput.MouseY = inputY;
+			PlayerInput.MouseInfo = info; PlayerInput.MouseInfoOld = oldInfo;
 		}
 	}
 
@@ -308,12 +360,16 @@ public sealed partial class MobileExternalUiSystem
 	{
 		if (dispatchingSilkyPointer && silkyCoordinates.TryGetValue(ui, out _)) {
 			int x = Main.mouseX, y = Main.mouseY, lastX = Main.lastMouseX, lastY = Main.lastMouseY;
+			int inputX = PlayerInput.MouseX, inputY = PlayerInput.MouseY;
+			var info = PlayerInput.MouseInfo; var oldInfo = PlayerInput.MouseInfoOld;
 			try {
 				MapSilkyDrawPointer(ui);
 				next(ui, time);
 			} finally {
 				Main.mouseX = x; Main.mouseY = y;
 				Main.lastMouseX = lastX; Main.lastMouseY = lastY;
+				PlayerInput.MouseX = inputX; PlayerInput.MouseY = inputY;
+				PlayerInput.MouseInfo = info; PlayerInput.MouseInfoOld = oldInfo;
 			}
 			return;
 		}

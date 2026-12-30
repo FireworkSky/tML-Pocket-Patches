@@ -14,6 +14,8 @@ public sealed partial class MobileExternalUiSystem
     private static System.Reflection.FieldInfo heroEnter;
     private static System.Reflection.MethodInfo heroUnfocus;
     private static object heroClickedField;
+    private static WeakReference<object> heroLastFocusedRef;
+    private static ulong heroLastFocusedTick;
 
     private static void LoadHeroSearchFocus(Mod hero)
     {
@@ -33,21 +35,43 @@ public sealed partial class MobileExternalUiSystem
         orig(box, sender, args);
         if (!Main.gameMenu && !MobileMenuSystem.DrawingEditorScene && MobileTextInputSystem.AutoInput && heroFocused(box)) {
             heroClickedField = box;
+            heroLastFocusedRef = new WeakReference<object>(box);
+            heroLastFocusedTick = Main.GameUpdateCount;
             MobileTextInputSystem.FocusNativeField(default);
         }
     }
 
     private static void DrawHeroTextbox(Action<object, SpriteBatch> orig, object box, SpriteBatch batch)
     {
-        bool editing = ReferenceEquals(box, heroClickedField) && heroFocused(box) && MobileTextInputSystem.AutoInput;
+        bool focusedBefore = heroFocused(box);
+        bool sameLast = heroLastFocusedRef != null && heroLastFocusedRef.TryGetTarget(out object lastBox) && ReferenceEquals(box, lastBox);
+        ulong nowTick = Main.GameUpdateCount;
+        bool staleFocus = sameLast && (nowTick < heroLastFocusedTick || nowTick - heroLastFocusedTick > 2UL);
+        if (focusedBefore && (!sameLast || staleFocus) && MobileTouchInput.UsingTouch
+            && !Main.gameMenu && !MobileMenuSystem.DrawingEditorScene && MobileTextInputSystem.AutoInput) {
+            heroLastFocusedRef = new WeakReference<object>(box);
+            heroLastFocusedTick = nowTick;
+            heroClickedField = box;
+            MobileTextInputSystem.FocusNativeField(default);
+        } else if (focusedBefore && sameLast) {
+            heroLastFocusedTick = nowTick;
+        } else if (!focusedBefore && sameLast) {
+            heroLastFocusedRef = null;
+        }
+        bool editing = ReferenceEquals(box, heroClickedField) && focusedBefore && MobileTextInputSystem.AutoInput;
         orig(box, batch);
         if (!editing || !heroFocused(box) || !(Main.inputTextEnter || Main.inputTextEscape)) return;
         heroClickedField = null;
-        // HERO has already applied GetInputText and notified KeyPressed. It calls
-        // OnEnterPress itself for a physical edge, but misses queued IME Enter.
-        if (Main.inputTextEnter && !(Main.keyState.IsKeyDown(Keys.Enter) && !Main.oldInputText.IsKeyDown(Keys.Enter)))
-            (heroEnter.GetValue(box) as EventHandler)?.Invoke(box, EventArgs.Empty);
-        heroUnfocus.Invoke(box, null);
+        try {
+            // HERO has already applied GetInputText and notified KeyPressed. It calls
+            // OnEnterPress itself for a physical edge, but misses queued IME Enter.
+            if (Main.inputTextEnter && !(Main.keyState.IsKeyDown(Keys.Enter) && !Main.oldInputText.IsKeyDown(Keys.Enter)))
+                (heroEnter.GetValue(box) as EventHandler)?.Invoke(box, EventArgs.Empty);
+            heroUnfocus.Invoke(box, null);
+        } finally {
+            if (!heroFocused(box))
+                heroLastFocusedRef = null;
+        }
     }
 
     private static void UnbindHeroSearch()
@@ -56,6 +80,8 @@ public sealed partial class MobileExternalUiSystem
         heroTextboxClick?.Dispose();
         heroTextboxDraw = heroTextboxClick = null;
         heroClickedField = null;
+        heroLastFocusedRef = null;
+        heroLastFocusedTick = 0UL;
         heroFocused = null;
         heroEnter = null;
         heroUnfocus = null;

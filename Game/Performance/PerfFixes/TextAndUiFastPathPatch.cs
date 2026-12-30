@@ -127,6 +127,7 @@ internal static class TextAndUiFastPathPatch
     private static uint _cachedLayerTick = uint.MaxValue;
     private static int _cachedBaseCount;
     private static readonly List<GameInterfaceLayer> ReusedLayerList = new(32);
+    private static Func<bool>? _bypassModUiLayerCache;
 
     // ---- PaintCacheKeys ----
     private sealed class TileVariationKeyComparer : IEqualityComparer<TilePaintSystemV2.TileVariationkey>
@@ -778,6 +779,7 @@ internal static class TextAndUiFastPathPatch
         // InnoVault reads live input in ModifyInterfaceLayers even between simulation ticks.
         if (modifyLayers is not null && !ModLoader.HasMod("InnoVault"))
         {
+            _bypassModUiLayerCache = BuildModUiLayerCacheBypass();
             created.Add(new Hook(
                 modifyLayers,
                 (ModifyLayersHook)OnCachedModifyInterfaceLayers,
@@ -786,6 +788,83 @@ internal static class TextAndUiFastPathPatch
         }
 
         return count;
+    }
+
+    // Mods such as Calamity and Wrath of the Gods show modal choices and dialogue without opening
+    // playerInventory or setting vanilla npcChatText; bypass the per-tick layer cache while active.
+    private static Func<bool>? BuildModUiLayerCacheBypass()
+    {
+        var checks = new List<Func<bool>>();
+
+        if (ModLoader.TryGetMod("CalamityMod", out Mod? calamity) && calamity?.Code is Assembly calAsm)
+        {
+            try
+            {
+                FieldInfo? draedonField = calAsm.GetType("CalamityMod.NPCs.CalamityGlobalNPC", throwOnError: false)
+                    ?.GetField("draedon", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                if (draedonField?.FieldType == typeof(int))
+                {
+                    checks.Add(Expression.Lambda<Func<bool>>(
+                        Expression.GreaterThanOrEqual(Expression.Field(null, draedonField), Expression.Constant(0))).Compile());
+                }
+
+                MethodInfo? popupActive = calAsm.GetType("CalamityMod.UI.PopupGUIManager", throwOnError: false)
+                    ?.GetProperty("AnyGUIsActive", AnyFlags)?.GetGetMethod(true);
+                if (popupActive?.IsStatic == true && popupActive.ReturnType == typeof(bool))
+                {
+                    checks.Add((Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), popupActive));
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        if (ModLoader.TryGetMod("NoxusBoss", out Mod? noxus) && noxus?.Code is Assembly noxAsm)
+        {
+            try
+            {
+                MethodInfo? solynVisible = noxAsm.GetType("NoxusBoss.Core.Graphics.UI.SolynDialogue.SolynDialogSystem", throwOnError: false)
+                    ?.GetProperty("Visible", AnyFlags)?.GetGetMethod(true);
+                if (solynVisible?.IsStatic == true && solynVisible.ReturnType == typeof(bool))
+                {
+                    checks.Add((Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), solynVisible));
+                }
+
+                MethodInfo? acceptanceOpacity = noxAsm.GetType("NoxusBoss.Content.NPCs.Bosses.Draedon.DraedonDialogue.DraedonAcceptanceUISystem", throwOnError: false)
+                    ?.GetProperty("Opacity", AnyFlags)?.GetGetMethod(true);
+                if (acceptanceOpacity?.IsStatic == true && acceptanceOpacity.ReturnType == typeof(float))
+                {
+                    checks.Add(Expression.Lambda<Func<bool>>(
+                        Expression.GreaterThan(Expression.Call(acceptanceOpacity), Expression.Constant(0f))).Compile());
+                }
+
+                MethodInfo? noteActive = noxAsm.GetType("NoxusBoss.Core.Graphics.UI.HandwrittenNote.HandwrittenNoteUI", throwOnError: false)
+                    ?.GetProperty("Active", AnyFlags)?.GetGetMethod(true);
+                if (noteActive?.IsStatic == true && noteActive.ReturnType == typeof(bool))
+                {
+                    checks.Add((Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), noteActive));
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        if (checks.Count == 0)
+        {
+            return null;
+        }
+
+        Func<bool>[] array = checks.ToArray();
+        return () =>
+        {
+            for (int i = 0; i < array.Length; i++)
+            {
+                if (array[i]()) return true;
+            }
+            return false;
+        };
     }
 
     private static bool _inReusedList;
@@ -807,7 +886,9 @@ internal static class TextAndUiFastPathPatch
         if (Main.gameMenu || Main.gamePaused || Main.playerInventory || Main.inFancyUI ||
             Main.mapFullscreen || Main.ingameOptionsWindow || Main.editChest || Main.editSign ||
             !string.IsNullOrEmpty(Main.npcChatText) ||
-            (Main.player is not null && Main.myPlayer >= 0 && Main.myPlayer < Main.player.Length && Main.player[Main.myPlayer] is { chest: >= 0 }))
+            (Main.player is not null && Main.myPlayer >= 0 && Main.myPlayer < Main.player.Length &&
+             Main.player[Main.myPlayer] is { chest: >= 0 } or { talkNPC: >= 0 }) ||
+            (_bypassModUiLayerCache is not null && _bypassModUiLayerCache()))
         {
             _cachedLayerTick = uint.MaxValue;
             orig(layers);
@@ -870,6 +951,7 @@ internal static class TextAndUiFastPathPatch
         _cachedActive = null;
         _cachedLayerTick = uint.MaxValue;
         _cachedBaseCount = 0;
+        _bypassModUiLayerCache = null;
         ReusedLayerList.Clear();
     }
 }

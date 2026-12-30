@@ -27,6 +27,7 @@ public partial class MobileInventorySystem
 				original = moveTop ? target.Top : target.Height;
 				adjustTop = moveTop;
 			}
+			if (original.Percent != 0f) return;
 			float value = Math.Max(1, original.Pixels - reduction);
 			if (adjustTop) element.Top.Set(value, original.Percent);
 			else element.Height.Set(value, original.Percent);
@@ -190,7 +191,8 @@ public partial class MobileInventorySystem
 		var point = screenPoint / Math.Max(.01f, MobileUiScale.EffectiveModScale);
 		return system.modePlace.Hit(point) || system.wrenchPlace.Hit(point) || system.difficultyPlace.Hit(point)
 			|| system.togglePlace.Hit(point) || system.skillPlace.Hit(point) || system.combinedPlace.Hit(point)
-			|| system.statPlace.Hit(point) || system.potionPlace.Hit(point) || system.treePlace.Hit(point);
+			|| system.statPlace.Hit(point) || system.potionPlace.Hit(point) || system.treePlace.Hit(point)
+			|| system.reforgePlace.Hit(point) || system.reforgeSlotPlace.Hit(point);
 	}
 
 	private void UpdateFargoPlacement(On_UserInterface.orig_Update orig, UserInterface ui, GameTime time)

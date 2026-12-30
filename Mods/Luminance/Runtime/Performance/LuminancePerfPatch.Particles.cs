@@ -125,7 +125,13 @@ internal static partial class LuminancePerfPatch
         bool anyNonManualDead = false;
         for (int i = 0; i < n && i < active.Count; i++)
         {
-            object p = active[i]!;
+            object? p = active[i];
+            if (p is null)
+            {
+                anyNonManualDead = true;
+                continue;
+            }
+
             int countBefore = active.Count;
             bool dead = stepAndCheck(p);
             if (active.Count < countBefore)

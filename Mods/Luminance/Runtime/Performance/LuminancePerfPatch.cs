@@ -43,7 +43,7 @@ internal static partial class LuminancePerfPatch
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
-    private const int UnusedRenderTargetTimeoutFrames = 3600; // 60s at 60 FPS (vanilla Luminance: 600 = 10s)
+    private const int UnusedRenderTargetTimeoutFrames = 1200; // 20s at 60 FPS (vanilla Luminance: 600 = 10s)
 
     private static readonly string[] TextureSizeParamNames =
     {
@@ -107,6 +107,7 @@ internal static partial class LuminancePerfPatch
         bool fullscreen);
 
     private static Func<object, bool>? _getRtIsUninitialized;
+    private static Func<object, bool>? _getRtIsDisposed;
     private static Action<object, bool>? _setRtIsDisposed;
     private static Func<object, bool>? _getRtShouldReset;
     private static Func<object, bool>? _getRtWaitingForFirstInit;
@@ -285,6 +286,7 @@ internal static partial class LuminancePerfPatch
     private static Func<object?>? _getShaderMainTarget;
     private static Func<object?>? _getShaderAuxTarget;
     private static readonly List<object> ActiveFiltersScratch = new(8);
+    private static bool _inApplyScreenFilters;
     private static readonly Dictionary<Type, Func<IDictionary, Func<object, float>, bool>?> TypedFilterAnyActive = new();
     private static readonly Dictionary<Type, Action<IDictionary, Func<object, float>, List<object>>?> TypedFilterCollectors = new();
     private static readonly Dictionary<Type, Action<IDictionary, Func<object, bool>>?> TypedBlendParticleCompactors = new();
@@ -476,6 +478,7 @@ internal static partial class LuminancePerfPatch
         _pixelCustomActions = null;
 
         _getRtIsUninitialized = null;
+        _getRtIsDisposed = null;
         _setRtIsDisposed = null;
         _getRtShouldReset = null;
         _getRtWaitingForFirstInit = null;
@@ -537,6 +540,7 @@ internal static partial class LuminancePerfPatch
         _getShaderMainTarget = null;
         _getShaderAuxTarget = null;
         ActiveFiltersScratch.Clear();
+        _inApplyScreenFilters = false;
         TypedFilterAnyActive.Clear();
         TypedFilterCollectors.Clear();
         TypedBlendParticleCompactors.Clear();

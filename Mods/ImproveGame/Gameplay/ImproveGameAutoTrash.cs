@@ -106,8 +106,14 @@ public partial class MobileInventorySystem
 	{
 		if (TrashPlayer == null) { trashOpen = false; return; }
 		var button = TrashCell(0);
+		Rectangle safe = layout.SafeViewport;
 		button.Y = Math.Clamp(layout.LeftAction(8).Bounds.Center.Y - button.Height / 2,
-			layout.SafeViewport.Top, Math.Max(layout.SafeViewport.Top, layout.SafeViewport.Bottom - button.Height));
+			safe.Top, Math.Max(safe.Top, safe.Bottom - button.Height));
+		Rectangle ammoBottom = layout.CoinAmmo(57).Bounds;
+		if (button.Intersects(ammoBottom)) {
+			int shiftedY = ammoBottom.Bottom + Math.Max(2, ammoBottom.Height / 10);
+			if (shiftedY + button.Height <= safe.Bottom) button.Y = shiftedY;
+		}
 		RecordHitArea(button);
 		InventoryButtonSurface(button, trashOpen ? "ToolSelected" : "Tool", Color.White * .86f);
 		Text(T("AutoTrashButton"), button, .75f);

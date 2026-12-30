@@ -53,7 +53,7 @@ internal sealed class FargoMultiplayerGuard : MobileSystem
 
     private static void GuardedStaticSync(Action<int, int> orig, int toWho, int fromWho)
     {
-        if (Main.netMode == 1 && !Main.gameMenu &&
+        if (Main.netMode != 0 && !Main.gameMenu &&
             (!ValidStaticSender(fromWho, Main.player?.Length ?? 0) || Main.player[fromWho] == null)) return;
         orig(toWho, fromWho);
     }

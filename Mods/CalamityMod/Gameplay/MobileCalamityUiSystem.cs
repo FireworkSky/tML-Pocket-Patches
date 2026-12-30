@@ -164,6 +164,7 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		}
 		RegisterEnchantLayout(calamity);
 		RegisterDifficultyLayout(calamity.Code);
+		RegisterDialogOverlays(calamity);
 		configType = calamity.Code.GetType("CalamityMod.CalamityClientConfig");
 		config = configType?.GetProperty("Instance", Flags)?.GetValue(null) ?? configType?.GetField("Instance", Flags)?.GetValue(null);
 		if (config == null || configType.GetProperty("MeterPosLock") == null) { config = null; return; }
@@ -198,8 +199,10 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		Add("CalamityMod.UI.Rippers.RipperUI", "AdrenalineMeter", "adrenBorderTex", 12, () => PlayerFlag(getAdrenalineEnabled));
 		Add("CalamityMod.UI.StealthUI", "StealthMeter", "edgeTexture", 1,
 			() => ConfigFlag(getConfigStealthMeter) && PlayerFlag(getWearingRogueArmor) && StealthMax() > 0f);
-		Add("CalamityMod.UI.DraedonsArsenal.ChargeMeterUI", "ChargeMeter", "edgeTexture", 1, () => ConfigFlag(getConfigChargeMeter) && ChargedItem());
-		Add("CalamityMod.UI.DraedonsArsenal.VisUI", "ChargeMeter", "edgeTexture", 1,
+		bool hasVisPos = configType.GetProperty("VisMeterPosX", Flags) != null && configType.GetProperty("VisMeterPosY", Flags) != null;
+		Add("CalamityMod.UI.DraedonsArsenal.ChargeMeterUI", "ChargeMeter", "edgeTexture", 1,
+			() => ConfigFlag(getConfigChargeMeter) && (ChargedItem() || (!hasVisPos && visGauntletType > 0 && Main.LocalPlayer.HeldItem?.type == visGauntletType)));
+		Add("CalamityMod.UI.DraedonsArsenal.VisUI", hasVisPos ? "VisMeter" : "ChargeMeter", "edgeTexture", 1,
 			() => ConfigFlag(getConfigChargeMeter) && visGauntletType > 0 && Main.LocalPlayer.HeldItem?.type == visGauntletType);
 		Add("CalamityMod.UI.SulphurousWaterMeter.SulphurousWaterMeterUI", "SulphuricWaterMeter", "edgeTexture", 1,
 			() => getSulphWaterOpacity != null && CalamityPlayer is object player && getSulphWaterOpacity(player) > 0f
@@ -309,6 +312,7 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		if (!drewDifficulty) difficultyHitPixels = Rectangle.Empty;
 		drewDifficulty = false;
 		drawnMeters.Clear();
+		ModifyDialogLayers(layers);
 		if (drawStealth == null || MobileJoystickConfig.Instance?.EnableMobileControls != true) return;
 		int controls = -1, stealth = -1;
 		bool hasMouseText = false;
@@ -357,12 +361,19 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		return Bounds;
 	}
 
+	private static readonly List<string> registeredAdapterIds = new();
+
 	private static void RegisterLayoutAdapters()
 	{
+		registeredAdapterIds.Clear();
+		var registeredPrefixes = new HashSet<string>(StringComparer.Ordinal);
 		foreach (Meter meter in meters) {
+			bool isVis = meter.Ui.Name == "VisUI";
+			// VisUI shares Calamity's ChargeMeterPosX/Y config when VisMeterPosX does not exist.
+			// Register one layout adapter per config key pair so the layout editor has no duplicate target.
+			if (!registeredPrefixes.Add(meter.Prefix)) continue;
 			Func<float> getScale = meter.GetScale;
 			Action<float> setScale = meter.SetScale;
-			bool isVis = meter.Ui.Name == "VisUI";
 			string adapterId = isVis ? "CalamityMod.VisMeter" : "CalamityMod." + meter.Prefix;
 			string nameKey = meter.Prefix switch {
 				"RageMeter" => "CalamityRage",
@@ -372,8 +383,10 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 				"SulphuricWaterMeter" => "SulphuricWaterMeter",
 				_ => "CalamityCharge"
 			};
+			registeredAdapterIds.Add(adapterId);
 			ExternalUiLayoutRegistry.Register(adapterId, nameKey,
-				() => meter.Visible() && (!layoutEditing || drawnMeters.Contains(meter.Ui)), () => Bounds(meter), center => SetCenter(meter, center), getScale, setScale, Save, SetLayoutEditing);
+				() => meter.Visible() && (!layoutEditing || drawnMeters.Contains(meter.Ui) || (adapterId == "CalamityMod.ChargeMeter" && drawnMeters.Any(t => t.Name == "VisUI"))),
+				() => Bounds(meter), center => SetCenter(meter, center), getScale, setScale, Save, SetLayoutEditing);
 		}
 	}
 	private static void SetLayoutEditing(bool editing) => layoutEditing = editing;
@@ -411,9 +424,19 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		try { save.Invoke(null, new[] { config }); }
 		catch (Exception ex) { MobileControlsSession.Logger.Warn("Could not save Calamity client config", ex); }
 	}
-	public override void OnWorldUnload() => difficultyHitPixels = Rectangle.Empty;
+	public override void OnWorldUnload()
+	{
+		difficultyHitPixels = Rectangle.Empty;
+		ClearDialogState();
+	}
 	public override void Unload() {
+		UnloadDialogOverlays();
+		ExternalUiLayoutRegistry.Remove(DifficultyAdapterId);
+		ExternalUiLayoutRegistry.Remove("CalamityMod.Enchant");
+		foreach (string id in registeredAdapterIds) ExternalUiLayoutRegistry.Remove(id);
+		registeredAdapterIds.Clear();
 		foreach (var hook in hooks) hook.Dispose(); hooks.Clear(); meters.Clear();
+		stealthUiLayer = null;
 		DifficultyAvailable = drewDifficulty = false;
 		isCalamityEnchanted = null;
 		drawStealth = null;

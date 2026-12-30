@@ -19,6 +19,11 @@ public sealed partial class MobileExternalUiSystem
 		BindBossLogButton(mod.Code);
 	}
 
+	private static void UnloadBossLogButton()
+	{
+		ExternalUiLayoutRegistry.Remove("BossChecklist.LogButton");
+	}
+
 	private static void BindBossLogButton(Assembly code)
 	{
 		var systemType = code.GetType("BossChecklist.Systems.BossLogSystem") ?? code.GetType("BossChecklist.BossUISystem");

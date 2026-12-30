@@ -37,6 +37,12 @@ public partial class MobileInventorySystem
 		reforgeSlotPlace.Restore();
 	}
 
+	internal static Vector2 ClampFargoReforgePosition(Vector2 windowTopLeft, float panelHeight, float safeBottomUi)
+	{
+		float maxY = Math.Max(0f, safeBottomUi - panelHeight);
+		return new Vector2(windowTopLeft.X, Math.Min(windowTopLeft.Y + 70f, maxY));
+	}
+
 	private bool PlaceFargoReforge(UserInterface ui, UIState state)
 	{
 		if (!Active || fargoReforgePanel.GetValue(state) is not UIElement panel || panel.Parent != state
@@ -50,9 +56,10 @@ public partial class MobileInventorySystem
 		// The savings text starts 70 UI units above the panel. The item slot is
 		// a sibling of the panel, while the hammer and prefix list are its children.
 		var position = inventory.ReforgeWindowPosition(new Vector2(size.Width, size.Height + 70), scale);
-		position.Y += 70;
+		position = ClampFargoReforgePosition(position, size.Height, inventory.SafeViewport.Bottom / scale);
 		reforgePlace.Move(ui, panel, position);
 		reforgeSlotPlace.Move(ui, slot, position + new Vector2(6));
+		ClearPanelDrag(panel);
 		return true;
 	}
 }

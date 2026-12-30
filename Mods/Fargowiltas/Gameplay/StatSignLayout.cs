@@ -68,7 +68,20 @@ public sealed partial class MobileExternalUiSystem
 		private static Rectangle Bounds(string id, Rectangle native)
 		{
 			var defaults = ScreenBounds(native.X, native.Y, native.Width, native.Height, Main.UIScale);
-			return MobileCalamityLayout.PanelBounds(defaults, PlayerInput.RealScreenWidth, PlayerInput.RealScreenHeight, ExternalUiLayoutRegistry.Layout(id));
+			return ClampStatSignBounds(defaults, PlayerInput.RealScreenWidth, PlayerInput.RealScreenHeight, ExternalUiLayoutRegistry.Layout(id));
+		}
+
+		private static Rectangle ClampStatSignBounds(Rectangle native, int width, int height, MobileInterfaceRegionLayout entry)
+		{
+			if (native.Width <= 0 || native.Height <= 0 || width <= 0 || height <= 0) return Rectangle.Empty;
+			float entryScale = entry?.Scale ?? 1f;
+			if (!float.IsFinite(entryScale) || entryScale <= 0f) entryScale = 1f;
+			float scale = Math.Min(entryScale, Math.Min(width / (float)native.Width, height / (float)native.Height));
+			int w = Math.Clamp((int)MathF.Round(native.Width * scale), 1, width);
+			int h = Math.Clamp((int)MathF.Round(native.Height * scale), 1, height);
+			int x = entry == null ? native.X : (int)MathF.Round(entry.CenterX * width) - w / 2;
+			int y = entry == null ? native.Y : (int)MathF.Round(entry.CenterY * height) - h / 2;
+			return new Rectangle(Math.Clamp(x, 0, width - w), Math.Clamp(y, 0, height - h), w, h);
 		}
 
 		private static void SetRect(UIElement element, float x, float y, float width, float height)
@@ -112,6 +125,13 @@ public sealed partial class MobileExternalUiSystem
 			}
 			Place(sign, Bounds(SignId, signDefault));
 			Place(hit, Bounds(HitId, hitDefault));
+		}
+
+		internal void Unload()
+		{
+			Restore();
+			ExternalUiLayoutRegistry.Remove(SignId);
+			ExternalUiLayoutRegistry.Remove(HitId);
 		}
 
 		internal void Restore()

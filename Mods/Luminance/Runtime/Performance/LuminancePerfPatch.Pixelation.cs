@@ -46,7 +46,7 @@ internal static partial class LuminancePerfPatch
                 return false;
             }
 
-            if (fCustomActions.GetValue(null) is not IDictionary customDict)
+            if (fCustomActions.GetValue(null) is not IDictionary customDict || Enum.GetValues(layerEnum).Length != 4)
             {
                 return false;
             }

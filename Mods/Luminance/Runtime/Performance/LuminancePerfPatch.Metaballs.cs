@@ -268,7 +268,8 @@ internal static partial class LuminancePerfPatch
         int pCount = particles.Count;
         for (int i = 0; i < pCount; i++)
         {
-            object p = particles[i]!;
+            object? p = particles[i];
+            if (p is null) continue;
             Vector2 c = _getMetaballInstCenter!(p) - screenPos;
             float half = MathF.Abs(_getMetaballInstSize!(p)) * 0.5f;
             float x0 = c.X - half - padX;
@@ -286,7 +287,18 @@ internal static partial class LuminancePerfPatch
         int layerCount = layers.Count;
         for (int i = 0; i < layerCount; i++)
         {
-            RenderTarget2D rt = getRt(layers[i]!);
+            object? layerObj = layers[i];
+            if (layerObj is null)
+            {
+                continue;
+            }
+
+            RenderTarget2D? rt = getRt(layerObj);
+            if (rt is null || rt.IsDisposed || rt.IsContentLost)
+            {
+                continue;
+            }
+
             int w = rt.Width;
             int h = rt.Height;
             if (w != Main.screenWidth || h != Main.screenHeight)

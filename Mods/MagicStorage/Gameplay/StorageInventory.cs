@@ -37,9 +37,20 @@ public sealed partial class MobileExternalUiSystem
 		if (Main.gameMenu || Main.mapFullscreen || MobileMenuSystem.DrawingEditorScene) return;
 		for (UIElement element = evt.Target; element != null && element != root; element = element.Parent) {
 			if (element.GetType().FullName != MagicStorageSearchBarName) continue;
+			// Do not open the soft keyboard when tapping a clear/reset child button inside the search bar.
+			if (evt.Target != element && IsSearchBarControlButton(evt.Target)) return;
 			MobileTextInputSystem.FocusNativeField(PanelBounds(element));
 			return;
 		}
+	}
+
+	private static bool IsSearchBarControlButton(UIElement target)
+	{
+		if (target == null) return false;
+		if (target is Terraria.GameContent.UI.Elements.UIImageButton) return true;
+		string name = target.GetType().Name;
+		return name.Contains("Button", StringComparison.OrdinalIgnoreCase)
+			|| name.Contains("Clear", StringComparison.OrdinalIgnoreCase);
 	}
 
 	private static void LoadMagicStorageSearch()

@@ -32,7 +32,8 @@ public sealed partial class MobileExternalUiSystem
 		internal void Place(object view)
 		{
 			if (view.GetType() != window || !api.Visible(view)) return;
-			if (!Main.playerInventory || Main.gameMenu || MobileJoystickInput.UseNativeInterface || !MobileInventorySystem.Enabled) {
+			if (!Main.playerInventory || Main.gameMenu || Main.ingameOptionsWindow || Main.inFancyUI
+				|| MobileJoystickInput.UseNativeInterface || !MobileInventorySystem.Enabled) {
 				Reset();
 				return;
 			}

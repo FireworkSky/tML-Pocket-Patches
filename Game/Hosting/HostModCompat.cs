@@ -32,6 +32,10 @@ internal static class HostModCompat
                 InstallCalamityHooks(calamity.Code, hooks);
             if (ModLoader.TryGetMod("Luminance", out Mod luminance))
                 InstallLuminanceHooks(luminance.Code, hooks);
+            if (ModLoader.TryGetMod("NoxusBoss", out Mod noxus))
+                InstallNoxusHooks(noxus.Code, hooks);
+            if (ModLoader.TryGetMod("CalamityOverhaul", out Mod overhaul))
+                InstallCalamityOverhaulHooks(overhaul.Code, hooks);
         }
         catch (Exception ex)
         {
@@ -75,6 +79,20 @@ internal static class HostModCompat
         HookAllByName(assembly, "Luminance.Core.Graphics.ManagedShader", "SetTexture", ProjectNetModeAsSinglePlayer, hooks);
         HookAllByName(assembly, "Luminance.Core.Graphics.ManagedShader", "Apply", ProjectNetModeAsSinglePlayer, hooks);
         HookAllByName(assembly, "Luminance.Core.Graphics.Particle", "Spawn", ProjectNetModeAsSinglePlayer, hooks);
+    }
+
+    private static void InstallNoxusHooks(Assembly assembly, List<IDisposable> hooks)
+    {
+        // Nameless Deity's client-side Ripper destruction feedback gates on Main.netMode != 2.
+        HookAllByName(assembly, "NoxusBoss.Content.NPCs.Bosses.NamelessDeity.SpecificEffectManagers.RipperUIDestructionSystem",
+            "PostUpdatePlayers", ProjectNetModeAsSinglePlayer, hooks);
+    }
+
+    private static void InstallCalamityOverhaulHooks(Assembly assembly, List<IDisposable> hooks)
+    {
+        // ModifyDraedonNPC suppresses vanilla Exo Mech selection and gates its own choice UI on !VaultUtils.isServer.
+        HookAllByName(assembly, "CalamityOverhaul.Content.Scenarios.Draedon.ModifyDraedonNPC",
+            "PostAI", ProjectVaultIsServerAsDedServ, hooks);
     }
 
     private static void HookAllByName(
@@ -128,6 +146,20 @@ internal static class HostModCompat
                 field.Name == nameof(Main.dedServ)))
         {
             cursor.EmitDelegate<Func<bool, bool>>(static value => value || HostSession.IsHosting);
+        }
+    }
+
+    private static void ProjectVaultIsServerAsDedServ(ILContext il)
+    {
+        var cursor = new ILCursor(il);
+        while (cursor.TryGotoNext(
+            MoveType.After,
+            instr => instr.OpCode == OpCodes.Call &&
+                instr.Operand is MethodReference method &&
+                method.DeclaringType.FullName == "InnoVault.VaultUtils" &&
+                method.Name == "get_isServer"))
+        {
+            cursor.EmitDelegate<Func<bool, bool>>(static value => HostSession.IsHosting ? Main.dedServ : value);
         }
     }
 }

@@ -24,7 +24,7 @@ public sealed partial class MobileExternalUiSystem
 	private static readonly List<ExternalUiBounds> drawnSilkyBounds = new();
 	private static readonly Dictionary<Type, string> silkyOwners = new();
 	private static Func<object, Vector2, object> silkyGetElement;
-	private static Func<object, object> silkyUi, silkyRoot;
+	private static Func<object, object> silkyUi, silkyRoot, silkyParent;
 	private static Func<object, bool> silkyEnabled, silkyInteractable, silkyIgnoresMouse, silkyDisablesMouse;
 	private static Func<object, IEnumerable> silkyChildren;
 	private static Func<object, Vector4> silkyBoundsRect;
@@ -66,6 +66,7 @@ public sealed partial class MobileExternalUiSystem
 		PropertyInfo childrenProp = rootType?.GetProperty("ElementsInOrder", Flags);
 		silkyChildrenOwnerType = childrenProp?.DeclaringType;
 		silkyChildren = CompilePropertyGetter<IEnumerable>(childrenProp);
+		silkyParent = CompilePropertyGetter<object>(rootType?.GetProperty("Parent"));
 		silkyIgnoresMouse = CompilePropertyGetter<bool>(rootType?.GetProperty("IgnoreMouseInteraction"));
 		silkyDisablesMouse = CompilePropertyGetter<bool>(rootType?.GetProperty("DisableMouseInteraction"));
 		FieldInfo boundsField = rootType?.GetField("Bounds");
@@ -107,7 +108,7 @@ public sealed partial class MobileExternalUiSystem
 		silkyOwners.Clear();
 		drawnSilkyBounds.Clear();
 		silkyGetElement = null;
-		silkyUi = silkyRoot = null;
+		silkyUi = silkyRoot = silkyParent = null;
 		silkyEnabled = silkyInteractable = null;
 		FindSilkyBounds(null);
 	}
@@ -180,6 +181,16 @@ public sealed partial class MobileExternalUiSystem
 		return top != null && !SpriteAbove(point, order) && !HitsLegacyView(point, order) && FrontmostModRoot(point) == null ? top : null;
 	}
 
+	private static bool SilkyAncestorDisablesMouse(object element)
+	{
+		if (silkyDisablesMouse == null) return false;
+		int depth = 0;
+		for (object current = element; current != null && depth++ < 64; current = silkyParent?.Invoke(current)) {
+			if (silkyDisablesMouse(current)) return true;
+		}
+		return false;
+	}
+
 	private static object HitSilkyUi(List<(object Ui, string Name)> panels, Vector2 point, ref int minLayer)
 	{
 		object top = null;
@@ -188,7 +199,7 @@ public sealed partial class MobileExternalUiSystem
 			object root = silkyRoot?.Invoke(ui);
 			if (root != null && silkyEnabled?.Invoke(root) == true && silkyInteractable?.Invoke(root) == true
 				&& silkyGetElement?.Invoke(root, SilkyScreenPoint(ui, point)) is object hit) {
-				if (silkyIgnoresMouse?.Invoke(hit) == true || silkyDisablesMouse?.Invoke(hit) == true) continue;
+				if (silkyIgnoresMouse?.Invoke(hit) == true || SilkyAncestorDisablesMouse(hit)) continue;
 				if (silkyBoundsRect != null && silkyBoundsOwnerType?.IsInstanceOfType(hit) == true) {
 					Vector4 box = silkyBoundsRect(hit);
 					if (CoversViewport(ScreenBounds(box.X, box.Y, box.Z, box.W, MobileUiScale.EffectiveModScale), new Rectangle(0, 0,

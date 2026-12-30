@@ -33,11 +33,19 @@ public sealed partial class MobileExternalUiSystem
 	private delegate void QueryTriggersOrig(ModPlayer player, Terraria.GameInput.TriggersSet triggers);
 	private delegate void QueryTriggersHook(QueryTriggersOrig orig, ModPlayer player, Terraria.GameInput.TriggersSet triggers);
 
+	private static Item SelectedQueryItem()
+	{
+		Item item = MobileInventorySystem.HighlightedQueryItem;
+		if (item is { IsAir: false }) return item;
+		item = MobileInventorySystem.TouchRecipeItem();
+		return item is { IsAir: false } ? item : null;
+	}
+
 	private static void ProcessBrowserTriggers(QueryTriggersOrig orig, ModPlayer player, Terraria.GameInput.TriggersSet triggers)
 	{
 		const string query = "RecipeBrowser/QueryHoveredItem";
 		if (!Terraria.GameInput.PlayerInput.Triggers.JustPressed.KeyStatus.TryGetValue(query, out bool pressed) || !pressed ||
-			(!MobileTouchInput.UsingTouch && !MobileModKeybinds.IsHeld(query)) || MobileInventorySystem.HighlightedQueryItem is not { IsAir: false } selected) {
+			(!MobileTouchInput.UsingTouch && !MobileModKeybinds.IsHeld(query)) || SelectedQueryItem() is not { } selected) {
 			orig(player, triggers);
 			return;
 		}
@@ -51,7 +59,7 @@ public sealed partial class MobileExternalUiSystem
 
 	internal static bool QueryHighlightedRecipe()
 	{
-		if (MobileInventorySystem.HighlightedQueryItem is not { IsAir: false } item ||
+		if (SelectedQueryItem() is not { } item ||
 			!ModLoader.TryGetMod("RecipeBrowser", out var browser)) return false;
 		var uiType = browser.Code.GetType("RecipeBrowser.RecipeBrowserUI");
 		var catalogType = browser.Code.GetType("RecipeBrowser.RecipeCatalogueUI");

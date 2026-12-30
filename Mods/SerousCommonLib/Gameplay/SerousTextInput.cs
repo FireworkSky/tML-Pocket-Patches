@@ -46,10 +46,12 @@ internal sealed class SerousTextInput : MobileSystem
 
 	// This queue is read only on the library's text-input path. Held hardware
 	// backspace, shortcuts, cursor movement and character filtering stay upstream.
-	private static bool ReadSoftBackspace(Queue<char> queue, out char character, StringBuilder text, ref int cursor)
+	internal static bool ReadSoftBackspace(Queue<char> queue, out char character, StringBuilder text, ref int cursor)
 	{
 		while (queue.TryDequeue(out character)) {
 			if (character != '\b') return true;
+			if (text == null || cursor <= 0) continue;
+			if (cursor > text.Length) cursor = text.Length;
 			if (cursor == 0) continue;
 			// SDLInputConnection emits one backspace per removed Unicode code point.
 			int start = cursor - 1;

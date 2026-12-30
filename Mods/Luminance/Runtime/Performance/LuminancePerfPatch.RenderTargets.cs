@@ -26,6 +26,7 @@ internal static partial class LuminancePerfPatch
 
             MethodInfo? targetGetter = rtType.GetProperty("Target", AnyFlags)?.GetGetMethod(true);
             MethodInfo? isUninitGetter = rtType.GetProperty("IsUninitialized", AnyFlags)?.GetGetMethod(true);
+            MethodInfo? isDisposedGetter = rtType.GetProperty("IsDisposed", AnyFlags)?.GetGetMethod(true);
             MethodInfo? setDisposed = rtType.GetProperty("IsDisposed", AnyFlags)?.GetSetMethod(true);
             MethodInfo? shouldResetGetter = rtType.GetProperty("ShouldResetUponScreenResize", AnyFlags)?.GetGetMethod(true);
             MethodInfo? waitingGetter = rtType.GetProperty("WaitingForFirstInitialization", AnyFlags)?.GetGetMethod(true);
@@ -53,6 +54,7 @@ internal static partial class LuminancePerfPatch
             }
 
             _getRtIsUninitialized = EmitInstanceMethodFunc<bool>(rtType, isUninitGetter);
+            _getRtIsDisposed = isDisposedGetter is not null ? EmitInstanceMethodFunc<bool>(rtType, isDisposedGetter) : null;
             _setRtIsDisposed = EmitInstanceAction<bool>(rtType, setDisposed);
             _getRtShouldReset = EmitInstanceMethodFunc<bool>(rtType, shouldResetGetter);
             _getRtWaitingForFirstInit = EmitInstanceMethodFunc<bool>(rtType, waitingGetter);
@@ -120,9 +122,14 @@ internal static partial class LuminancePerfPatch
             return;
         }
 
-        int count = targets.Count;
-        for (int i = 0; i < count; i++)
+        // Iterate backwards because Dispose() can remove the target from ManagedTargets.
+        for (int i = targets.Count - 1; i >= 0; i--)
         {
+            if (i >= targets.Count)
+            {
+                continue;
+            }
+
             object? t = targets[i];
             if (t is not null && _getRtSubjectToGc!(t) && !_getRtIsUninitialized!(t))
             {
@@ -158,6 +165,13 @@ internal static partial class LuminancePerfPatch
             return;
         }
 
+        Func<object, bool>? getDisposed = _getRtIsDisposed;
+        Action<object, int, int>? recreate = _recreateRt;
+        if (recreate is null)
+        {
+            return;
+        }
+
         int count = targets.Count;
         for (int i = 0; i < count; i++)
         {
@@ -165,7 +179,13 @@ internal static partial class LuminancePerfPatch
             if (target is not null && _getRtShouldReset!(target) && !_getRtWaitingForFirstInit!(target))
             {
                 object captured = target;
-                Main.QueueMainThreadAction(() => _recreateRt!(captured, Main.screenWidth, Main.screenHeight));
+                Main.QueueMainThreadAction(() =>
+                {
+                    if (ReferenceEquals(_recreateRt, recreate) && Main.screenWidth > 0 && Main.screenHeight > 0 && (getDisposed is null || !getDisposed(captured)))
+                    {
+                        recreate(captured, Main.screenWidth, Main.screenHeight);
+                    }
+                });
             }
         }
     }

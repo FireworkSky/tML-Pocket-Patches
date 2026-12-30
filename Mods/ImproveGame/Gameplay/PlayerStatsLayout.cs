@@ -108,8 +108,10 @@ public partial class MobileInventorySystem
             originalHeight = button.Height;
             originalImageScale = (float)statsImageScale.GetValue(button);
         }
-        if (button.Width.Pixels == originalWidth.Pixels * factor && button.Height.Pixels == originalHeight.Pixels * factor) return;
-        statsImageScale.SetValue(button, originalImageScale * factor);
+        float targetImageScale = originalImageScale * factor;
+        if (button.Width.Pixels == originalWidth.Pixels * factor && button.Height.Pixels == originalHeight.Pixels * factor
+            && MathF.Abs((float)statsImageScale.GetValue(button) - targetImageScale) < .0001f) return;
+        statsImageScale.SetValue(button, targetImageScale);
         button.Width.Set(originalWidth.Pixels * factor, originalWidth.Percent);
         button.Height.Set(originalHeight.Pixels * factor, originalHeight.Percent);
         button.Recalculate();

@@ -94,6 +94,7 @@ internal static class HighFpsFramePatch
     private static bool _tsSplitting;
     private static int _tsDoneStage = 3;
     private static int _tsNext;
+    private static Func<bool>? _tsIsDraedonSelecting;
 
     public static bool TickSplitResuming;
     public static bool TickSplitPending;
@@ -721,6 +722,7 @@ internal static class HighFpsFramePatch
             localHooks.Add(new Hook(mainUpdate, (MainUpdateHook)OnTickSplitMainUpdate, order));
 
             created.AddRange(localHooks);
+            _tsIsDraedonSelecting = TryBindDraedonSelecting();
             _tsActive = true;
             Console.WriteLine("[MobilePerfTickSplit] 4-stage tick splitting active with HighFPSSupport.");
         }
@@ -815,9 +817,39 @@ internal static class HighFpsFramePatch
         }
     }
 
+    // Calamity clears AbleToSelectExoMech in ResetEffects (stage 0) and sets it in Draedon.AI (stage 1).
+    // Pause tick splitting while Draedon is waiting for a mech choice so the selection UI never flickers off.
+    private static Func<bool>? TryBindDraedonSelecting()
+    {
+        if (!ModLoader.TryGetMod("CalamityMod", out Mod? calamity) || calamity?.Code is null)
+            return null;
+        try
+        {
+            FieldInfo? draedonField = calamity.Code.GetType("CalamityMod.NPCs.CalamityGlobalNPC", throwOnError: false)
+                ?.GetField("draedon", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            FieldInfo? mechField = calamity.Code.GetType("CalamityMod.World.CalamityWorld", throwOnError: false)
+                ?.GetField("DraedonMechToSummon", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            if (draedonField is null || draedonField.FieldType != typeof(int) || mechField is null)
+                return null;
+
+            BinaryExpression hasDraedon = Expression.GreaterThanOrEqual(
+                Expression.Field(null, draedonField),
+                Expression.Constant(0));
+            BinaryExpression noMechChosen = Expression.Equal(
+                Expression.Convert(Expression.Field(null, mechField), typeof(int)),
+                Expression.Constant(0));
+            return Expression.Lambda<Func<bool>>(Expression.AndAlso(hasDraedon, noMechChosen)).Compile();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static bool ShouldSplitTick() =>
         _tsActive && Main.netMode == 0 && !Main.gameMenu && !Main.gamePaused && Program.IsMainThread &&
-        _tsMotionInterpolation is not null && _tsMotionInterpolation();
+        _tsMotionInterpolation is not null && _tsMotionInterpolation() &&
+        (_tsIsDraedonSelecting is null || !_tsIsDraedonSelecting());
 
     private static bool TickSplitBeforeUpdate(object hook)
     {
@@ -1022,6 +1054,7 @@ internal static class HighFpsFramePatch
         _tsInterpolate = null;
         _tsUpdateEverything = null;
         _tsKeyframeInterpolator = null;
+        _tsIsDraedonSelecting = null;
         TsSorted.Clear();
         TsStageOfType.Clear();
     }

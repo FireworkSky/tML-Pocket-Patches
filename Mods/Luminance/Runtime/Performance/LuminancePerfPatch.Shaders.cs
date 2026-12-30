@@ -405,82 +405,108 @@ internal static partial class LuminancePerfPatch
             return;
         }
 
-        ActiveFiltersScratch.Clear();
-        Func<object, float> getOpacity = _getScreenFilterOpacity!;
-        Action<IDictionary, Func<object, float>, List<object>>? typedFilters = GetTypedFilterCollector(filters.GetType());
-        if (typedFilters is not null)
+        bool usingScratch = !_inApplyScreenFilters;
+        List<object> activeList = usingScratch ? ActiveFiltersScratch : new List<object>(4);
+        if (usingScratch)
         {
-            typedFilters(filters, getOpacity, ActiveFiltersScratch);
+            _inApplyScreenFilters = true;
+            activeList.Clear();
         }
-        else
+
+        try
         {
-            foreach (DictionaryEntry entry in filters)
+            Func<object, float> getOpacity = _getScreenFilterOpacity!;
+            Action<IDictionary, Func<object, float>, List<object>>? typedFilters = GetTypedFilterCollector(filters.GetType());
+            if (typedFilters is not null)
             {
-                object? f = entry.Value;
-                if (f is not null && getOpacity(f) > 0f)
+                typedFilters(filters, getOpacity, activeList);
+            }
+            else
+            {
+                foreach (DictionaryEntry entry in filters)
                 {
-                    ActiveFiltersScratch.Add(f);
+                    object? f = entry.Value;
+                    if (f is not null && getOpacity(f) > 0f)
+                    {
+                        activeList.Add(f);
+                    }
                 }
             }
+
+            // Skip both gravDir == -1f RT blits when no Luminance screen filter is active.
+            if (activeList.Count == 0)
+            {
+                return;
+            }
+
+            GraphicsDevice gd = Main.instance.GraphicsDevice;
+            SpriteBatch sb = Main.spriteBatch;
+            Func<object, RenderTarget2D> getRt = _getManagedRtTarget!;
+            object? mainManaged = _getShaderMainTarget?.Invoke();
+            object? auxManaged = _getShaderAuxTarget?.Invoke();
+            if (mainManaged is null || auxManaged is null)
+            {
+                return;
+            }
+
+            RenderTarget2D? mainRt = getRt(mainManaged);
+            RenderTarget2D? auxRt = getRt(auxManaged);
+            if (mainRt is null || mainRt.IsDisposed || mainRt.IsContentLost ||
+                auxRt is null || auxRt.IsDisposed || auxRt.IsContentLost)
+            {
+                return;
+            }
+
+            RenderTarget2D? output = null;
+            RenderTarget2D input = screenTarget1;
+            if (Main.player[Main.myPlayer].gravDir == -1f)
+            {
+                output = auxRt;
+                gd.SetRenderTarget(auxRt);
+                gd.Clear(clearColor);
+                sb.Begin(
+                    SpriteSortMode.Immediate,
+                    BlendState.AlphaBlend,
+                    SamplerState.LinearClamp,
+                    DepthStencilState.Default,
+                    RasterizerState.CullNone,
+                    null,
+                    Matrix.Invert(Main.GameViewMatrix.EffectMatrix));
+                sb.Draw(input, Vector2.Zero, null, Color.White, 0f, Vector2.Zero, 1f, SpriteEffects.FlipVertically, 0f);
+                sb.End();
+                input = auxRt;
+            }
+
+            Action<object, bool, string?> applyFilter = _screenFilterApply!;
+            int activeCount = activeList.Count;
+            for (int i = 0; i < activeCount; i++)
+            {
+                output = ReferenceEquals(input, mainRt) ? auxRt : mainRt;
+                gd.SetRenderTarget(output);
+                gd.Clear(clearColor);
+                sb.Begin(SpriteSortMode.Immediate, BlendState.AlphaBlend);
+                applyFilter(activeList[i], true, null);
+                sb.Draw(input, Vector2.Zero, Main.ColorOfTheSkies);
+                sb.End();
+                input = output;
+            }
+
+            if (output is not null)
+            {
+                gd.SetRenderTarget(screenTarget1);
+                // Replace every pixel, including transparent pixels from the filter.
+                sb.Begin(SpriteSortMode.Deferred, BlendState.Opaque);
+                sb.Draw(output, Vector2.Zero, Color.White);
+                sb.End();
+            }
         }
-
-        // Skip both gravDir == -1f RT blits when no Luminance screen filter is active.
-        if (ActiveFiltersScratch.Count == 0)
+        finally
         {
-            return;
-        }
-
-        GraphicsDevice gd = Main.instance.GraphicsDevice;
-        SpriteBatch sb = Main.spriteBatch;
-        Func<object, RenderTarget2D> getRt = _getManagedRtTarget!;
-        object mainManaged = _getShaderMainTarget!()!;
-        object auxManaged = _getShaderAuxTarget!()!;
-
-        RenderTarget2D? output = null;
-        RenderTarget2D input = screenTarget1;
-        if (Main.player[Main.myPlayer].gravDir == -1f)
-        {
-            RenderTarget2D auxRt = getRt(auxManaged);
-            output = auxRt;
-            gd.SetRenderTarget(auxRt);
-            gd.Clear(clearColor);
-            sb.Begin(
-                SpriteSortMode.Immediate,
-                BlendState.AlphaBlend,
-                SamplerState.LinearClamp,
-                DepthStencilState.Default,
-                RasterizerState.CullNone,
-                null,
-                Matrix.Invert(Main.GameViewMatrix.EffectMatrix));
-            sb.Draw(input, Vector2.Zero, null, Color.White, 0f, Vector2.Zero, 1f, SpriteEffects.FlipVertically, 0f);
-            sb.End();
-            input = auxRt;
-        }
-
-        RenderTarget2D mainRt = getRt(mainManaged);
-        Action<object, bool, string?> applyFilter = _screenFilterApply!;
-        int activeCount = ActiveFiltersScratch.Count;
-        for (int i = 0; i < activeCount; i++)
-        {
-            output = ReferenceEquals(input, mainRt) ? getRt(auxManaged) : mainRt;
-            gd.SetRenderTarget(output);
-            gd.Clear(clearColor);
-            sb.Begin(SpriteSortMode.Immediate, BlendState.AlphaBlend);
-            applyFilter(ActiveFiltersScratch[i], true, null);
-            sb.Draw(input, Vector2.Zero, Main.ColorOfTheSkies);
-            sb.End();
-            input = output;
-        }
-
-        ActiveFiltersScratch.Clear();
-
-        if (output is not null)
-        {
-            gd.SetRenderTarget(screenTarget1);
-            // Replace every pixel, including transparent pixels from the filter.
-            sb.Begin(SpriteSortMode.Deferred, BlendState.Opaque);
-            sb.Draw(output, Vector2.Zero, Color.White);
-            sb.End();
+            if (usingScratch)
+            {
+                ActiveFiltersScratch.Clear();
+                _inApplyScreenFilters = false;
+            }
         }
     }
 

@@ -103,11 +103,14 @@ public sealed partial class MobileExternalUiSystem
 		float offset = 0;
 		if (MobileInventorySystem.Active) {
 			var layout = new MobileInventoryLayout(PlayerInput.RealScreenWidth, PlayerInput.RealScreenHeight);
+			float scale = Math.Max(.01f, Main.UIScale);
 			float gap = 4 * layout.Scale;
 			float bagBottom = layout.PlacedBounds(MobileInterfaceRegion.InventoryItems).Bottom;
 			float top = panel.Top.Pixels;
-			float maxTop = (layout.SafeViewport.Bottom - gap) / Main.UIScale - panel.Height.Pixels;
-			offset = Math.Max(0, Math.Min((bagBottom + gap) / Main.UIScale, maxTop) - top);
+			float minTop = (layout.SafeViewport.Top + gap) / scale;
+			float maxTop = (layout.SafeViewport.Bottom - gap) / scale - panel.Height.Pixels;
+			float desiredTop = Math.Clamp((bagBottom + gap) / scale, minTop, Math.Max(minTop, maxTop));
+			offset = desiredTop - top;
 		}
 		if (root.Top.Pixels == offset) return;
 		root.Top.Pixels = offset;

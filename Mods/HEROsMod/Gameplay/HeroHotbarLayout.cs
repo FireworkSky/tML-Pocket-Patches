@@ -92,9 +92,10 @@ public sealed partial class MobileExternalUiSystem
 
 	private static Vector2 HeroBarOffset()
 	{
+		float uiScale = Main.UIScale;
 		if (MobileJoystickConfig.Instance?.EnableMobileControls != true || ExternalUiLayoutRegistry.Layout(HeroHotbarId) is not { } layout
-			|| getHeroServiceBar() is not { } bar || Main.UIScale <= 0f) return Vector2.Zero;
-		var screen = new Vector2(PlayerInput.RealScreenWidth, PlayerInput.RealScreenHeight) / Main.UIScale;
+			|| getHeroServiceBar() is not { } bar || !(uiScale > 0f)) return Vector2.Zero;
+		var screen = new Vector2(PlayerInput.RealScreenWidth, PlayerInput.RealScreenHeight) / uiScale;
 		if (screen.X <= 0 || screen.Y <= 0) return Vector2.Zero;
 		var half = new Vector2(heroBarWidth(bar), heroBarHeight(bar)) / 2f;
 		float scale = Math.Clamp(layout.Scale, .5f, 2f);
@@ -113,7 +114,7 @@ public sealed partial class MobileExternalUiSystem
 		var center = Vector2.Clamp(new Vector2(layout.CenterX, layout.CenterY) * screen, minimum, maximum);
 		// Scale about the service bar's top-center so its closed body still
 		// disappears below screenHeight, leaving the arrow accessible above it.
-		return center - new Vector2(Main.screenWidth / 2f, shown + scaledHalf.Y);
+		return center - new Vector2(screen.X / 2f, shown + scaledHalf.Y);
 	}
 
 	private static bool TryGetHeroBarScale(object view, out Vector2 pivot, out float scale)

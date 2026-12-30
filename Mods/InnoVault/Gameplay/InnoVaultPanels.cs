@@ -34,6 +34,10 @@ public sealed partial class MobileExternalUiSystem
 	private static Action<object, SpriteBatch> innoVaultDraw;
 	private static Func<int> getVaultLeftKey, getVaultRightKey, getVaultMiddleKey;
 	private static Action<int> setVaultLeftKey, setVaultRightKey, setVaultMiddleKey;
+	private static Func<bool> innoVaultNarrativeActive;
+	private static readonly Dictionary<Type, Func<object, Rectangle>> innoVaultNarrativeRectGetters = new();
+	private static readonly List<Rectangle> innoVaultNarrativeRects = new();
+	private static Func<Vector2, bool> innoVaultNarrativeOverlayHit;
 	private static bool innoVaultHasLayouts;
 	private static int innoVaultDrawOrder;
 
@@ -219,6 +223,7 @@ public sealed partial class MobileExternalUiSystem
 	{
 		innoVaultDrawOrder = 0;
 		innoVaultHasLayouts = false;
+		innoVaultNarrativeRects.Clear();
 		if (innoVaultAssembly == null) return;
 		var profile = MobileMenuSystem.InterfaceLayoutDraft ?? MobileJoystickConfig.Instance?.InterfaceLayout;
 		if (profile?.ExternalElements == null) return;
@@ -291,6 +296,7 @@ public sealed partial class MobileExternalUiSystem
 			}
 
 			innoVaultAssembly = assembly;
+			BindInnoVaultNarrative(assembly);
 			return true;
 		} catch (Exception error) {
 			UnloadInnoVaultPanels();
@@ -385,6 +391,86 @@ public sealed partial class MobileExternalUiSystem
 		return state;
 	}
 
+	private static void BindInnoVaultNarrative(Assembly assembly)
+	{
+		Type runnerType = assembly.GetType("InnoVault.Narrative.Runtime.NarrativeRunner");
+		PropertyInfo activeProp = runnerType?.GetProperty("Active", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+		if (activeProp?.GetMethod == null) return;
+		innoVaultNarrativeActive = Expression.Lambda<Func<bool>>(
+			Expression.NotEqual(Expression.Property(null, activeProp), Expression.Constant(null, activeProp.PropertyType))).Compile();
+		innoVaultNarrativeOverlayHit = HitsInnoVaultNarrativeOverlay;
+		RegisterInteractiveOverlay(innoVaultNarrativeOverlayHit);
+	}
+
+	private static Func<object, Rectangle> GetNarrativeRectGetter(Type type)
+	{
+		if (innoVaultNarrativeRectGetters.TryGetValue(type, out var cached)) return cached;
+		Func<object, Rectangle> getter = null;
+		try {
+			FieldInfo layoutField = null;
+			for (Type t = type; t != null && layoutField == null; t = t.BaseType)
+				layoutField = t.GetField("Layout", Flags);
+			if (layoutField != null) {
+				MemberInfo rectMember = (MemberInfo)layoutField.FieldType.GetProperty("PanelRect", Flags)
+					?? layoutField.FieldType.GetField("PanelRect", Flags);
+				if (rectMember != null) {
+					ParameterExpression p = Expression.Parameter(typeof(object), "h");
+					Expression layout = Expression.Field(Expression.Convert(p, layoutField.DeclaringType), layoutField);
+					Expression rect = rectMember is PropertyInfo pi ? Expression.Property(layout, pi) : Expression.Field(layout, (FieldInfo)rectMember);
+					if (rect.Type == typeof(Rectangle)) {
+						Expression body = layoutField.FieldType.IsValueType
+							? rect
+							: Expression.Condition(Expression.NotEqual(layout, Expression.Constant(null, layoutField.FieldType)), rect, Expression.Constant(Rectangle.Empty));
+						getter = Expression.Lambda<Func<object, Rectangle>>(body, p).Compile();
+					}
+				}
+			}
+			if (getter == null && type.GetField("UIHitBox", Flags) is { FieldType: var ft } hitBox && ft == typeof(Rectangle)) {
+				ParameterExpression p = Expression.Parameter(typeof(object), "h");
+				getter = Expression.Lambda<Func<object, Rectangle>>(
+					Expression.Field(Expression.Convert(p, hitBox.DeclaringType), hitBox), p).Compile();
+			}
+		} catch { }
+		return innoVaultNarrativeRectGetters[type] = getter;
+	}
+
+	private static void RecordNarrativeHandleBounds(object handle)
+	{
+		if (innoVaultNarrativeActive == null) return;
+		Type type = handle.GetType();
+		if (type.Namespace?.StartsWith("InnoVault.Narrative", StringComparison.Ordinal) != true
+			&& type.BaseType?.Namespace?.StartsWith("InnoVault.Narrative", StringComparison.Ordinal) != true)
+			return;
+		var getter = GetNarrativeRectGetter(type);
+		if (getter == null) return;
+		Rectangle raw = getter(handle);
+		if (raw.Width <= 1 || raw.Height <= 1) return;
+		float scale = drawingUnscaled ? 1f : Main.UIScale;
+		if (!float.IsFinite(scale) || scale <= 0f) scale = 1f;
+		Rectangle screen = new(
+			(int)MathF.Floor(raw.X * scale),
+			(int)MathF.Floor(raw.Y * scale),
+			(int)MathF.Ceiling(raw.Width * scale),
+			(int)MathF.Ceiling(raw.Height * scale));
+		screen.Inflate(8, 8);
+		innoVaultNarrativeRects.Add(screen);
+	}
+
+	private static bool HitsInnoVaultNarrativeOverlay(Vector2 point)
+	{
+		if (innoVaultNarrativeActive == null || !innoVaultNarrativeActive()) return false;
+		Point p = point.ToPoint();
+		for (int i = 0; i < innoVaultNarrativeRects.Count; i++) {
+			if (innoVaultNarrativeRects[i].Contains(p)) return true;
+		}
+		if (innoVaultNarrativeRects.Count == 0) {
+			int w = PlayerInput.RealScreenWidth, h = PlayerInput.RealScreenHeight;
+			if (w > 0 && h > 0 && Utils.CenteredRectangle(new Vector2(w * 0.5f, h * 0.65f), new Vector2(w * 0.72f, h * 0.62f)).Contains(p))
+				return true;
+		}
+		return false;
+	}
+
 	private static void WrapInnoVaultCore<T>(Action<T, float> next, T handle, float frames) where T : class
 		=> RunInnoVaultHandle(handle, () => next(handle, frames));
 
@@ -422,6 +508,7 @@ public sealed partial class MobileExternalUiSystem
 		bool wasInterface = Main.LocalPlayer?.mouseInterface == true;
 		try {
 			invoke();
+			RecordNarrativeHandleBounds(handle);
 		} finally {
 			bool interacted = !wasInterface && Main.LocalPlayer?.mouseInterface == true;
 			if (state != null && activeVaultDraw.State == state && drawFinished)
@@ -566,8 +653,9 @@ public sealed partial class MobileExternalUiSystem
 			}
 
 			// UIHandleLoader.UpdateKeyState ran during ModifyInterfaceLayers before PointerScope activated.
-			// Mirror the active touch edge into keyLeftPressState so UIHandles receive direct taps cleanly.
-			if (touchActive && getVaultLeftKey != null && setVaultLeftKey != null) {
+			// Mirror the active touch edge into keyLeftPressState for placed handles and active Narrative views.
+			bool syncTouchKeys = touchActive || (MobileTouchInput.UsingTouch && MobileDirectPointer.InterfaceActive && innoVaultNarrativeActive?.Invoke() == true);
+			if (syncTouchKeys && getVaultLeftKey != null && setVaultLeftKey != null) {
 				restoreKeys = true;
 				leftKey = getVaultLeftKey();
 				rightKey = getVaultRightKey?.Invoke() ?? 0;
@@ -630,6 +718,7 @@ public sealed partial class MobileExternalUiSystem
 		foreach (var id in innoVaultHandles.Keys) ExternalUiLayoutRegistry.Remove(id);
 		innoVaultHandles.Clear();
 		innoVaultIds.Clear();
+		innoVaultNarrativeRects.Clear();
 		HasActiveInnoVaultTransform = false;
 		activeVaultDraw = default;
 		drawFinished = false;
@@ -637,6 +726,11 @@ public sealed partial class MobileExternalUiSystem
 
 	private static void UnloadInnoVaultPanels()
 	{
+		UnregisterInteractiveOverlay(innoVaultNarrativeOverlayHit);
+		innoVaultNarrativeOverlayHit = null;
+		innoVaultNarrativeActive = null;
+		innoVaultNarrativeRectGetters.Clear();
+		innoVaultNarrativeRects.Clear();
 		for (int i = innoVaultHooks.Count - 1; i >= 0; i--) innoVaultHooks[i].Dispose();
 		innoVaultHooks.Clear();
 		ClearInnoVaultLayouts();

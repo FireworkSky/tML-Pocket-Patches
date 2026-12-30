@@ -72,10 +72,13 @@ public static class Patcher
         return userFrameSkipMode;
     }
 
-    internal static bool ResolveForegroundFixedTimeStep(
-        int frameCap,
-        FrameSkipMode userFrameSkipMode = FrameSkipMode.Off) =>
-        ResolveForegroundFrameSkipMode(frameCap, userFrameSkipMode) == FrameSkipMode.On;
+    internal static bool ShouldDeferFixedStepPacerAnchor(
+        FrameSkipMode effectiveFrameSkipMode,
+        bool nativeFramePacingActive,
+        long nextDeadlineNs) =>
+        effectiveFrameSkipMode == FrameSkipMode.On &&
+        !nativeFramePacingActive &&
+        nextDeadlineNs == 0;
 
     internal static bool ShouldSkipPacerForSubtleCatchUp(
         FrameSkipMode effectiveFrameSkipMode,
@@ -145,11 +148,11 @@ public static class Patcher
     private delegate bool UnloadHook(UnloadOrig orig);
     private static readonly List<IDisposable> hooks = new();
     private static FramePacer pacer = new(120);
-    // Match FNA's 166,667-tick (16.6667 ms) fixed step so Game.Tick never re-enters Thread.Sleep(1).
-    private static readonly FramePacer stockPacer = new(DefaultFixedStepTicks * 100L);
+    private static readonly FramePacer stockPacer = new(60);
     private static ThirtyFpsSpiralBreaker spiralBreaker;
     private static int updatesSinceLastPresent;
     private static bool breakThirtyFpsLockNextUpdate;
+    private static bool pendingFixedStepAnchor;
     private static int foregroundFrameCap = 120;
     private static ILHook? timingHook;
     private static IAndroidBridge? bridge;
@@ -196,13 +199,12 @@ public static class Patcher
     {
         bridge = androidBridge;
         foregroundFrameCap = frameCap;
-        pacer = frameCap == 60
-            ? new FramePacer(DefaultFixedStepTicks * 100L)
-            : new FramePacer(frameCap > 0 ? frameCap : 120);
+        pacer = new FramePacer(frameCap > 0 ? frameCap : 120);
         stockPacer.Reset();
         spiralBreaker.Reset();
         updatesSinceLastPresent = 0;
         breakThirtyFpsLockNextUpdate = false;
+        pendingFixedStepAnchor = false;
         lastNativeTargetFps = 0;
         runtimeVsyncSynced = false;
         foregroundFramesSinceReady = 0;
@@ -241,6 +243,15 @@ public static class Patcher
 
     private static void OnStockSixtyFpsDoUpdate(DoUpdateOrig orig, Main main, ref GameTime gameTime)
     {
+        if (pendingFixedStepAnchor)
+        {
+            pendingFixedStepAnchor = false;
+            if (pacer.NextDeadlineNs == 0)
+            {
+                pacer.AdvanceDeadlineIfPast();
+            }
+        }
+
         bool guardActive = (timingHook == null || !IsHighFpsCap(foregroundFrameCap)) && !Main.dedServ;
         if (guardActive)
         {
@@ -466,6 +477,7 @@ public static class Patcher
         timingHook?.Dispose();
         timingHook = null;
         pacer.Reset();
+        pendingFixedStepAnchor = false;
         SyncNativeTargetFps(60);
     }
 
@@ -496,6 +508,7 @@ public static class Patcher
     private static void Tick(TickOrig orig, Game game)
     {
         SyncNativeTargetFps(ActiveTargetFps);
+        bool deferFixedStepAnchor = false;
         if (timingHook != null && game is Main && IsForeground)
         {
             if (!runtimeVsyncSynced && !Performance.ModLoadFastPathPatch.IsLoadingOrSplash)
@@ -517,12 +530,51 @@ public static class Patcher
                 }
             }
             FrameSkipMode effectiveFrameSkip = ResolveForegroundFrameSkipMode(foregroundFrameCap, Main.FrameSkipMode);
-            if (foregroundFrameCap != 0 && !ShouldSkipPacerForSubtleCatchUp(effectiveFrameSkip, Main.UpdateTimeAccumulator))
-                pacer.WaitForNextFrame(IsNativeFramePacingActive());
+            if (foregroundFrameCap != 0)
+            {
+                bool nativePacing = IsNativeFramePacingActive();
+                if (nativePacing)
+                {
+                    pacer.WaitForNextFrame(true);
+                }
+                else if (ShouldSkipPacerForSubtleCatchUp(effectiveFrameSkip, Main.UpdateTimeAccumulator))
+                {
+                    pacer.AdvanceDeadlineIfPast();
+                }
+                else if (ShouldDeferFixedStepPacerAnchor(effectiveFrameSkip, nativePacing, pacer.NextDeadlineNs))
+                {
+                    deferFixedStepAnchor = true;
+                    pendingFixedStepAnchor = true;
+                }
+                else
+                {
+                    pacer.WaitForNextFrame(false);
+                }
+            }
             game.IsFixedTimeStep = effectiveFrameSkip == FrameSkipMode.On;
         }
-        else pacer.Reset();
-        orig(game);
+        else
+        {
+            pacer.Reset();
+            pendingFixedStepAnchor = false;
+        }
+        bool tickCompleted = false;
+        try
+        {
+            orig(game);
+            tickCompleted = true;
+        }
+        finally
+        {
+            if (deferFixedStepAnchor && pendingFixedStepAnchor)
+            {
+                pendingFixedStepAnchor = false;
+                if (tickCompleted && pacer.NextDeadlineNs == 0)
+                {
+                    pacer.AdvanceDeadlineIfPast();
+                }
+            }
+        }
     }
 
     private static void Prepare(PrepareOrig orig, GraphicsDeviceManager manager, object sender, PreparingDeviceSettingsEventArgs args)
@@ -549,6 +601,7 @@ public static class Patcher
         spiralBreaker.Reset();
         updatesSinceLastPresent = 0;
         breakThirtyFpsLockNextUpdate = false;
+        pendingFixedStepAnchor = false;
         bridge = null;
         lastNativeTargetFps = 0;
         runtimeVsyncSynced = false;

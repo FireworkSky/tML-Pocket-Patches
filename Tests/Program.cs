@@ -511,6 +511,21 @@ internal static class Program
         Assert(!pacer.WaitForNextFrame(nativeFramePacingActive: true), "Native pacing active must bypass CPU pacer.");
         Assert(pacer.NextDeadlineNs == 0, "Bypassing CPU pacer must clear deadline.");
 
+        // AdvanceDeadlineIfPast anchors unanchored deadlines, preserves future deadlines, and refreshes stale ones.
+        lastSleepTarget = 0;
+        pacer.AdvanceDeadlineIfPast();
+        Assert(lastSleepTarget == 0 && pacer.NextDeadlineNs == clock + interval,
+            "AdvanceDeadlineIfPast must anchor an unanchored deadline without sleeping.");
+        long futureDeadline = pacer.NextDeadlineNs;
+        clock += interval / 2;
+        pacer.AdvanceDeadlineIfPast();
+        Assert(pacer.NextDeadlineNs == futureDeadline,
+            "AdvanceDeadlineIfPast must preserve a deadline that is still in the future.");
+        clock = futureDeadline + 5_000_000L;
+        pacer.AdvanceDeadlineIfPast();
+        Assert(pacer.NextDeadlineNs == clock + interval,
+            "AdvanceDeadlineIfPast must advance a stale deadline past now to avoid post-dip catch-up stutters.");
+
         // 60 FPS cap with Swappy OFF must switch PresentationInterval to Immediate.
         string? prevSwappy = Environment.GetEnvironmentVariable("TML_PERF_SWAPPY");
         try
@@ -532,9 +547,9 @@ internal static class Program
             Environment.SetEnvironmentVariable("TML_PERF_SWAPPY", prevSwappy);
         }
 
-        // Custom frame cap parsing, 60 FPS accumulator floor, sub-60 real-time fixed-step mode, and ADPF/replay routing.
-        Assert(FramePacer.ComputeIntervalNs(60) == 16_666_668L,
-            "60 FPS pacer interval must be >= 16,666,668 ns to avoid under-shooting Terraria's (double)(1f/60f) threshold.");
+        // Custom frame cap parsing, 60 FPS fixed-step floor, sub-60 real-time fixed-step mode, and ADPF/replay routing.
+        Assert(FramePacer.ComputeIntervalNs(60) == 16_666_700L,
+            "60 FPS pacer interval must match FNA's 166,667-tick (16,666,700 ns) fixed step.");
         Assert(FrameRate.Patcher.ParseFrameCap(null, legacyHighFpsEnabled: false) == 60 &&
                FrameRate.Patcher.ParseFrameCap(null, legacyHighFpsEnabled: true) == 120 &&
                FrameRate.Patcher.ParseFrameCap("0", legacyHighFpsEnabled: false) == 0 &&
@@ -553,13 +568,12 @@ internal static class Program
                FrameRate.Patcher.ResolveForegroundFrameSkipMode(90, Terraria.Enums.FrameSkipMode.On) == Terraria.Enums.FrameSkipMode.Off &&
                FrameRate.Patcher.ResolveForegroundFrameSkipMode(0, Terraria.Enums.FrameSkipMode.On) == Terraria.Enums.FrameSkipMode.Off,
             "Sub-60 caps must force FrameSkipMode.On, 60 FPS must honor the user's FrameSkipMode, and >60/unlimited must force FrameSkipMode.Off.");
-        Assert(FrameRate.Patcher.ResolveForegroundFixedTimeStep(45, Terraria.Enums.FrameSkipMode.Off) &&
-               FrameRate.Patcher.ResolveForegroundFixedTimeStep(60, Terraria.Enums.FrameSkipMode.On) &&
-               !FrameRate.Patcher.ResolveForegroundFixedTimeStep(60, Terraria.Enums.FrameSkipMode.Subtle) &&
-               !FrameRate.Patcher.ResolveForegroundFixedTimeStep(60, Terraria.Enums.FrameSkipMode.Off) &&
-               !FrameRate.Patcher.ResolveForegroundFixedTimeStep(90, Terraria.Enums.FrameSkipMode.On) &&
-               !FrameRate.Patcher.ResolveForegroundFixedTimeStep(0, Terraria.Enums.FrameSkipMode.On),
-            "IsFixedTimeStep must be enabled for sub-60 caps and 60 FPS with FrameSkipMode.On only.");
+        Assert(FrameRate.Patcher.ShouldDeferFixedStepPacerAnchor(Terraria.Enums.FrameSkipMode.On, nativeFramePacingActive: false, nextDeadlineNs: 0) &&
+               !FrameRate.Patcher.ShouldDeferFixedStepPacerAnchor(Terraria.Enums.FrameSkipMode.On, nativeFramePacingActive: true, nextDeadlineNs: 0) &&
+               !FrameRate.Patcher.ShouldDeferFixedStepPacerAnchor(Terraria.Enums.FrameSkipMode.On, nativeFramePacingActive: false, nextDeadlineNs: 1) &&
+               !FrameRate.Patcher.ShouldDeferFixedStepPacerAnchor(Terraria.Enums.FrameSkipMode.Subtle, nativeFramePacingActive: false, nextDeadlineNs: 0) &&
+               !FrameRate.Patcher.ShouldDeferFixedStepPacerAnchor(Terraria.Enums.FrameSkipMode.Off, nativeFramePacingActive: false, nextDeadlineNs: 0),
+            "Deferred fixed-step pacer anchoring must trigger only for unanchored FrameSkipMode.On with native pacing inactive.");
         Assert(!FrameRate.Patcher.ShouldSkipPacerForSubtleCatchUp(Terraria.Enums.FrameSkipMode.On, 0.05) &&
                !FrameRate.Patcher.ShouldSkipPacerForSubtleCatchUp(Terraria.Enums.FrameSkipMode.Off, 0.05) &&
                !FrameRate.Patcher.ShouldSkipPacerForSubtleCatchUp(Terraria.Enums.FrameSkipMode.Subtle, 0.01) &&

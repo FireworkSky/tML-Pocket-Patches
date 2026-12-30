@@ -367,7 +367,7 @@ public static class AdpfPatch
     private static void OnModLoaderLoad(LoadOrig orig, CancellationToken token)
     {
         // Cancellation can recursively load just the built-in mod before the outer call returns.
-        if (Interlocked.Increment(ref _modLoadingDepth) == 1)
+        if (Interlocked.Increment(ref _modLoadingDepth) == 1 && _gameStateEnabled)
             _bridge?.SetGameState(true, AndroidGameStateMode.Content);
         try
         {
@@ -375,7 +375,7 @@ public static class AdpfPatch
         }
         finally
         {
-            if (Interlocked.Decrement(ref _modLoadingDepth) == 0)
+            if (Interlocked.Decrement(ref _modLoadingDepth) == 0 && _gameStateEnabled)
             {
                 NotifyModLoadExit(_bridge, Volatile.Read(ref _loadingDepth));
             }

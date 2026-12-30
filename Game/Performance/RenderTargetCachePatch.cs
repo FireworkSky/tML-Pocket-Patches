@@ -472,13 +472,31 @@ public static class RenderTargetCachePatch
         c.Emit(CecilOpCodes.Call, setNested);
         c.Emit(CecilOpCodes.Endfinally);
 
-        il.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Finally)
+        var newHandler = new ExceptionHandler(ExceptionHandlerType.Finally)
         {
             TryStart = insertedTryStart,
             TryEnd = insertedFinallyStart,
             HandlerStart = insertedFinallyStart,
             HandlerEnd = afterCall,
-        });
+        };
+        var instructions = il.Body.Instructions;
+        int newTryIdx = instructions.IndexOf(insertedTryStart);
+        int newEndIdx = instructions.IndexOf(afterCall);
+        int insertAt = il.Body.ExceptionHandlers.Count;
+        for (int i = 0; i < il.Body.ExceptionHandlers.Count; i++)
+        {
+            ExceptionHandler existing = il.Body.ExceptionHandlers[i];
+            int existingStart = instructions.IndexOf(existing.TryStart);
+            int existingEnd = existing.HandlerEnd is not null
+                ? instructions.IndexOf(existing.HandlerEnd)
+                : instructions.Count;
+            if (existingStart >= 0 && existingStart <= newTryIdx && existingEnd >= newEndIdx)
+            {
+                insertAt = i;
+                break;
+            }
+        }
+        il.Body.ExceptionHandlers.Insert(insertAt, newHandler);
         return true;
     }
 

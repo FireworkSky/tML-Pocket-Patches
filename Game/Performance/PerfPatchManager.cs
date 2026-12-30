@@ -268,7 +268,7 @@ public static class PerfPatchManager
             ClearPreLoadHooks();
         });
         bool result = orig();
-        PerfFixes.AssetMemoryPatch.AfterModUnload(CurrentConfig);
+        OnGameThread(() => PerfFixes.AssetMemoryPatch.AfterModUnload(CurrentConfig));
         return result;
     }
 

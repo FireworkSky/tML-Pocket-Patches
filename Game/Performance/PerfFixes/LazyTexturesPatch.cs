@@ -610,11 +610,18 @@ internal static class LazyTexturesPatch
         return Resolve(entry) ?? texture;
     }
 
+    internal static bool ShouldDeferMode(AssetRequestMode mode) => mode == AssetRequestMode.AsyncLoad;
+
     public static Asset<Texture2D> Defer(string name, AssetRequestMode mode)
     {
-        if (!Active || mode == AssetRequestMode.DoNotLoad)
+        if (!Active || !ShouldDeferMode(mode))
         {
-            return ModContent.Request<Texture2D>(name, mode);
+            Asset<Texture2D> asset = ModContent.Request<Texture2D>(name, mode);
+            if (Active && mode == AssetRequestMode.ImmediateLoad && asset.Value is { } tex)
+            {
+                Real(tex);
+            }
+            return asset;
         }
 
         try
@@ -651,16 +658,25 @@ internal static class LazyTexturesPatch
 
     public static Asset<Texture2D> OwnRequest(string name, AssetRequestMode mode)
     {
-        if (mode != AssetRequestMode.AsyncLoad || !Active)
+        if (!Active)
         {
             return ModContent.Request<Texture2D>(name, mode);
+        }
+        if (!ShouldDeferMode(mode))
+        {
+            Asset<Texture2D> asset = ModContent.Request<Texture2D>(name, mode);
+            if (mode == AssetRequestMode.ImmediateLoad && asset.Value is { } tex)
+            {
+                Real(tex);
+            }
+            return asset;
         }
         return Defer(name, mode);
     }
 
     public static Asset<Texture2D> OwnRepositoryRequest(AssetRepository repository, string name, AssetRequestMode mode)
     {
-        if (mode == AssetRequestMode.AsyncLoad && Active)
+        if (ShouldDeferMode(mode) && Active)
         {
             Mod? mod;
             lock (Gate)
@@ -699,7 +715,12 @@ internal static class LazyTexturesPatch
             }
         }
 
-        return repository.Request<Texture2D>(name, mode);
+        Asset<Texture2D> fallbackAsset = repository.Request<Texture2D>(name, mode);
+        if (Active && mode == AssetRequestMode.ImmediateLoad && fallbackAsset.Value is { } fallbackTex)
+        {
+            Real(fallbackTex);
+        }
+        return fallbackAsset;
     }
 
     internal static Texture2D Real(Texture2D texture)
@@ -854,6 +875,21 @@ internal static class LazyTexturesPatch
 
     private static Texture2D? Resolve(Entry entry)
     {
+        if (!Program.IsMainThread)
+        {
+            Texture2D? current = entry.Asset.Value;
+            if (current is not null && !ReferenceEquals(current, entry.StandIn) && !current.IsDisposed)
+            {
+                return current;
+            }
+            if (entry.Failed)
+            {
+                return null;
+            }
+            Main.QueueMainThreadAction(() => Resolve(entry));
+            return entry.StandIn;
+        }
+
         lock (entry)
         {
             Texture2D? current = entry.Asset.Value;
@@ -1432,7 +1468,7 @@ internal static class LazyTexturesPatch
                             if (checkPixel && pixelTokens.Contains(callToken))
                             {
                                 if (op == EmitOpCodes.Ldftn || op == EmitOpCodes.Ldvirtftn ||
-                                    def.GetGenericParameters().Count != 0 || md.GetTypeDefinition(th).GetGenericParameters().Count != 0)
+                                    def.GetGenericParameters().Count != 0 || IsGeneric(md, th))
                                     code.IndirectPixels = true;
                                 hitPixel = true;
                             }

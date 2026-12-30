@@ -158,8 +158,12 @@ internal sealed class HostTransport : IDisposable
         {
             if (Volatile.Read(ref closed) != 0)
                 return false;
-            try { return !(client.Client.Poll(0, SelectMode.SelectRead) && client.Available == 0); }
-            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { return false; }
+            try
+            {
+                Socket sock = client.Client;
+                return sock != null && !(sock.Poll(0, SelectMode.SelectRead) && client.Available == 0);
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException or NullReferenceException) { return false; }
         }
 
         public void Close()
@@ -206,7 +210,7 @@ internal sealed class HostTransport : IDisposable
         {
             if (!IsConnected()) return false;
             try { return client.Available > 0; }
-            catch (Exception e) when (e is SocketException or ObjectDisposedException) { Close(); return false; }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException or NullReferenceException) { Close(); return false; }
         }
         public void AsyncReceive(byte[] data, int offset, int size, SocketReceiveCallback callback, object state = null)
         {
@@ -215,11 +219,12 @@ internal sealed class HostTransport : IDisposable
             int received = 0;
             try
             {
-                int available = client.Available;
-                if (available > 0)
-                    received = client.Client.Receive(data, offset, Math.Min(available, size), SocketFlags.None);
+                Socket sock = client.Client;
+                int available = sock != null ? client.Available : 0;
+                if (sock != null && available > 0)
+                    received = sock.Receive(data, offset, Math.Min(available, size), SocketFlags.None);
             }
-            catch (Exception e) when (e is SocketException or ObjectDisposedException)
+            catch (Exception e) when (e is SocketException or ObjectDisposedException or NullReferenceException)
             {
                 Close();
             }

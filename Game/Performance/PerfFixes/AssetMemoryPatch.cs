@@ -608,7 +608,7 @@ internal static class AssetMemoryPatch
             }
 
             var stale = new List<object>();
-            foreach (DictionaryEntry pair in states)
+            foreach (DictionaryEntry pair in SnapshotEntries(states))
             {
                 if (pair.Key is not MethodBase method || pair.Value is null)
                 {
@@ -638,9 +638,15 @@ internal static class AssetMemoryPatch
                 }
             }
 
-            foreach (object key in stale)
+            if (stale.Count > 0)
             {
-                states.Remove(key);
+                lock (states)
+                {
+                    foreach (object key in stale)
+                    {
+                        states.Remove(key);
+                    }
+                }
             }
 
             if (stale.Count > 0)
@@ -716,7 +722,7 @@ internal static class AssetMemoryPatch
                 }
 
                 int droppedNow = 0;
-                foreach (DictionaryEntry entry in _hmStates)
+                foreach (DictionaryEntry entry in SnapshotEntries(_hmStates))
                 {
                     object? state = entry.Value;
                     if (state is null)
@@ -767,6 +773,29 @@ internal static class AssetMemoryPatch
         }
     }
 
+    private static List<DictionaryEntry> SnapshotEntries(IDictionary states)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                lock (states)
+                {
+                    var snapshot = new List<DictionaryEntry>(states.Count);
+                    foreach (DictionaryEntry pair in states)
+                    {
+                        snapshot.Add(pair);
+                    }
+                    return snapshot;
+                }
+            }
+            catch (InvalidOperationException) when (attempt < 2)
+            {
+            }
+        }
+        return new List<DictionaryEntry>();
+    }
+
     private static bool CanRebuildFromMetadata(MethodBase source)
     {
         if (source is DynamicMethod)
@@ -800,7 +829,7 @@ internal static class AssetMemoryPatch
 
             try
             {
-                foreach (DictionaryEntry entry in _hmStates)
+                foreach (DictionaryEntry entry in SnapshotEntries(_hmStates))
                 {
                     if (entry.Value is null ||
                         _hmSourceField?.GetValue(entry.Value) is not MethodBase source ||

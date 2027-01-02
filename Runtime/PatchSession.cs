@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using MobileLauncher.Bootstrap.Compatibility;
 using MobileLauncher.Bootstrap.Platform;
@@ -28,6 +29,7 @@ public sealed class PatchSession : IDisposable
         try
         {
             Compatibility.ConsoleCompatibility.Install(session.hooks);
+            Compatibility.OrientationCompatibility.Install(session.hooks);
             Compatibility.TcpSocketTeardownGuard.Install(session.hooks);
             if (Environment.GetEnvironmentVariable("TML_DEDICATED_SERVER") == "1")
             {
